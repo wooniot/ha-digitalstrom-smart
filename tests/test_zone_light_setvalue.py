@@ -207,21 +207,40 @@ def test_wall_switch_off_after_brightness_on():
 
 
 def test_global_all_off_after_brightness_on():
-    """Global 'all off' (v4.2.6-beta1/2): apartment scene + zone.N.light; no per-zone callScene."""
+    """Global 'all off': apartment scene clears setValue mark; stateChange then turns off.
+
+    v4.2.9 stopped poll-inactive from forcing lights off (firmware 1.19.13 bug:
+    zone.N.light=inactive after every callScene(force=true) while lamp is physically on).
+    Genuine off transitions always arrive as stateChange events, including after
+    apartment scenes — the stateChange path is tested in test_zone_scene_clears_mark.
+    This test verifies (a) the apartment scene clears the mark and (b) a subsequent
+    stateChange=inactive does turn the light off, which is the real production path.
+    """
     coord = make_coordinator(); light = make_light(coord)
     zone_off(coord, light)
     asyncio.run(light.async_turn_on(brightness=200))
-    scene_event(coord, 0, 72, group=0)  # apartment scene, e.g. absent / all off
+    scene_event(coord, 0, 72, group=0)  # apartment scene clears all setValue marks
+    # poll-inactive is still ignored (firmware-bug protection); lamp stays on until event
     poll(coord, 2)
+    assert is_on(coord) is True, "poll-inactive must still be ignored even after apartment scene"
+    # the stateChange event that follows the apartment scene turns the light off
+    light_state_event(coord, "inactive")
     assert is_on(coord) is False
 
 
 def test_restart_seed_corrected_by_poll():
-    """v4.2.6-beta2: seed from getLastCalledScene says on, zone.N.light says off -> off."""
+    """Stale seed from getLastCalledScene: poll-inactive is ignored (v4.2.9 invariant).
+
+    Before v4.2.9 the poll corrected the stale seed to False.  Since v4.2.9 poll-inactive
+    never forces a light off (because firmware 1.19.13 returns zone.N.light=inactive after
+    every callScene(force=true) while the lamp is physically on).  At startup the seed
+    therefore stays on until the first stateChange event clarifies the real state.
+    """
     coord = make_coordinator()
     coord.set_zone_state(ZONE, GROUP_LIGHT, scene=SCENE_MAX, is_on=True)
     poll(coord, 2)
-    assert is_on(coord) is False
+    # poll-inactive does not override the seed — stateChange would
+    assert is_on(coord) is True
 
 
 def test_scene_on_then_inactive_event_is_off():
@@ -233,13 +252,21 @@ def test_scene_on_then_inactive_event_is_off():
 
 
 def test_active_state_rearms_inactive():
-    """Once the dSS reports active again, a later inactive is genuine."""
+    """poll-active clears setValue mark; subsequent poll-inactive is still ignored.
+
+    v4.2.9: poll-inactive never forces a light off (firmware bug protection).
+    A poll reporting active clears the setValue mark and sets the light on.
+    But a following poll reporting inactive is still ignored — the firmware can
+    send zone.N.light=inactive repeatedly after callScene(force=true).
+    Genuine off transitions come via stateChange, tested separately.
+    """
     coord = make_coordinator(); light = make_light(coord)
     zone_off(coord, light)
     asyncio.run(light.async_turn_on(brightness=255))
-    poll(coord, 1)
-    poll(coord, 2)
-    assert is_on(coord) is False
+    poll(coord, 1)   # active: clears setValue mark, light stays on
+    poll(coord, 2)   # inactive: still ignored — firmware may still be sending stale data
+    assert is_on(coord) is True
+    # a stateChange=inactive would turn it off (see test_active_event_then_inactive_event_is_off)
 
 
 def test_zone_scene_clears_mark():
