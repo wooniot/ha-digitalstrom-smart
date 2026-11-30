@@ -192,8 +192,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Opt-in: controleer de blijvend-divergente Joker-actoren eens per twee
             # vangnet-cycli i.p.v. elke cyclus (CONF_DIVERGENT_HALF_RATE). Uit by
             # default; events houden de set tussendoor live (René, 20 okt 2026).
-            # Opt-in anonymous telemetry (CONF_TELEMETRY). Off by default:
-            # without an explicit opt-in the coordinator sends nothing.
+            # Anonymous telemetry (CONF_TELEMETRY). On by default; when the user
+            # switches it off the coordinator sends nothing (also after restart).
             coordinator.telemetry_enabled = bool(
                 entry.options.get(CONF_TELEMETRY, DEFAULT_TELEMETRY)
             )
