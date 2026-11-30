@@ -11,7 +11,7 @@ INTEGRATION_AUTHOR_ID = "MN-HJD-2026"
 INTEGRATION_URL = "https://github.com/wooniot/ha-digitalstrom-smart"
 # Fallback only: the real version comes from manifest.json
 # (coordinator._integration_version). Keep in sync; validate.yml checks it.
-INTEGRATION_VERSION = "4.3.0-beta3"
+INTEGRATION_VERSION = "4.3.0-beta4"
 
 # Application name shown in dSS Configurator under registered applications
 DSS_APP_NAME = "WoonIoT HA Connect"
