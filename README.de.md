@@ -245,6 +245,10 @@ Home Assistant verwendet automatisch die richtige Sprache basierend auf Ihrer Sy
 
 ## Änderungsprotokoll
 
+### v4.3.0-beta4 (2026-11-30) — Fix: Binärsensoren fälschlicherweise aktiv nach teilweiser Zonenszene
+
+- **Fix #62: Binärsensoren schalten nicht mehr mit, wenn nur ein Teil der Geräte in einer Zone eingeschaltet wird.** Wenn eine Szene nur einen Teil der Geräte in einer Zone einschaltet, gibt die dSS-API `getDevices` für jedes Gerät in der Gruppe `binaryInputs[0]["state"]=1` zurück — auch für Geräte, deren Ausgang ausgeschaltet blieb. Die Integration gleicht den Binärzustand nun mit dem eigenen `on`-Flag des Geräts aus derselben API-Antwort ab. Für Ausgangsgeräte, die ausgeschaltet sind, wird der Binärzustand unterdrückt. Reine Binäreingänge (Taster, PIR, Kontakte) sind nicht betroffen. Keine zusätzlichen API-Aufrufe, keine zusätzliche dSS-Last.
+
 ### v4.3.0-beta3 (2026-11-30) — Code bereinigt, keine funktionale Änderung
 
 - Alle Kommentare, Beschreibungen und Logmeldungen im Code sind jetzt Englisch und kürzer; Logzeilen mischen nicht mehr Niederländisch und Englisch.

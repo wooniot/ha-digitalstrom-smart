@@ -259,6 +259,10 @@ Home Assistant automatically uses the correct language based on your system lang
 
 ## Changelog
 
+### v4.3.0-beta4 (2026-11-30) — Fix: binary sensors falsely active after partial zone scene
+
+- **Fix #62: binary sensors no longer flip on after a partial scene.** When a scene turns on only a subset of devices in a zone, the dSS `getDevices` API returns `binaryInputs[0]["state"]=1` for every device in the zone group — including those whose output stayed off. The integration now cross-checks the binary state against the device's own `on` flag from the same API response. For output devices that are off, the binary state is suppressed. Pure binary-input sensors (buttons, PIR, contacts) are unaffected. No extra API calls, zero extra dSS load.
+
 ### v4.3.0-beta3 (2026-11-30) — Code cleanup, no functional change
 
 - All code comments, docstrings and log messages are now in English and shorter; log lines no longer mix Dutch and English.
