@@ -245,6 +245,11 @@ Home Assistant verwendet automatisch die richtige Sprache basierend auf Ihrer Sy
 
 ## Änderungsprotokoll
 
+### v4.3.0-beta3 (2026-11-30) — Code bereinigt, keine funktionale Änderung
+
+- Alle Kommentare, Beschreibungen und Logmeldungen im Code sind jetzt Englisch und kürzer; Logzeilen mischen nicht mehr Niederländisch und Englisch.
+- Ungenutzter Code und Importe entfernt. Das Verhalten ist unverändert (geprüft durch Vergleich der Codestruktur vorher und nachher).
+
 ### v4.3.0-beta2 (2026-11-30) — Ausschalter für Telemetrie, geprüftes TLS, Apple Home
 
 - **Telemetrie: echter Ausschalter.** Der anonyme tägliche Ping ist standardmäßig an und lässt sich unter Einstellungen > Geräte & Dienste > Digital Strom Smart > Konfigurieren ausschalten. Aus heißt: es wird nichts gesendet, auch kein wartender Wiederholungsversuch.

@@ -253,6 +253,11 @@ Home Assistant gebruikt automatisch de juiste taal op basis van je systeemtaal. 
 
 ## Wijzigingslog
 
+### v4.3.0-beta3 (2026-11-30) — Code opgeschoond, geen functionele wijziging
+
+- Alle commentaar, beschrijvingen en logmeldingen in de code zijn nu Engels en compacter; logregels mengen geen Nederlands en Engels meer.
+- Ongebruikte code en imports verwijderd. Het gedrag is ongewijzigd (gecontroleerd door de codestructuur voor en na te vergelijken).
+
 ### v4.3.0-beta2 (2026-11-30) — Uit-knop voor telemetrie, gecontroleerde TLS, Apple Home
 
 - **Telemetrie: echte uit-knop.** De anonieme dagelijkse ping staat standaard aan en is nu uit te zetten via Instellingen > Apparaten en diensten > Digital Strom Smart > Configureren. Uit betekent: er wordt niets verstuurd, ook geen wachtende herhaalpoging.

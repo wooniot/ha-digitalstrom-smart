@@ -259,6 +259,11 @@ Home Assistant automatically uses the correct language based on your system lang
 
 ## Changelog
 
+### v4.3.0-beta3 (2026-11-30) — Code cleanup, no functional change
+
+- All code comments, docstrings and log messages are now in English and shorter; log lines no longer mix Dutch and English.
+- Unused code and imports removed. Behaviour is unchanged (verified by comparing the code structure before and after).
+
 ### v4.3.0-beta2 (2026-11-30) — Telemetry off switch, verified TLS, v4.2.11 fixes
 
 - **Telemetry: real off switch.** The anonymous daily ping stays on by default, but can now be switched off under Settings > Devices & Services > Digital Strom Smart > Configure. Off means nothing is sent, also no pending retry. See Privacy & Telemetry.
