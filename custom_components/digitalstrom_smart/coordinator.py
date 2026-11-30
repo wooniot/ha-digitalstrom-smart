@@ -12,12 +12,14 @@ from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import DigitalStromApi, DigitalStromApiError, DigitalStromAuthError
 from .license import check_pro_license, sync_pro_issue
+from .nudge import build_nudge, nudge_type_from_response
 import aiohttp
 
 from .const import (
@@ -301,7 +303,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         self._parse_structure(structure)
         self._telemetry_sent = False
         self._telemetry_last: float = 0  # timestamp of last successful ping
-        self._nudge_shown: str = ""  # nudge type shown this session
+        # CONF_TELEMETRY (options flow, set in __init__ before the first
+        # refresh). On by default; when the user turns it off nothing is sent.
+        self.telemetry_enabled: bool = False
+        self._nudge_shown: set[str] = set()  # nudge types shown this session
 
         # Scene discovery data
         # Key: (zone_id, group, scene_nr) -> str (user-defined name)
@@ -3459,9 +3464,12 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 )
             raise UpdateFailed(f"Poll failed: {err}") from err
 
-        # Send anonymous telemetry ping (at startup + every 24h)
+        # Anonymous telemetry ping (at startup + every 24h), only while the
+        # telemetry option is on (default on, user can switch it off).
         now = _time.time()
-        if not self._telemetry_sent or (now - self._telemetry_last > 86400):
+        if self.telemetry_enabled and (
+            not self._telemetry_sent or (now - self._telemetry_last > 86400)
+        ):
             self._telemetry_sent = True
             self._telemetry_last = now
             self.hass.async_create_task(self._send_telemetry())
@@ -3552,7 +3560,15 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         return version
 
     async def _send_telemetry(self) -> None:
-        """Send anonymous ping to WoonIoT (best-effort, retry on fail)."""
+        """Send the anonymous ping to WoonIoT (best-effort, retry on fail).
+
+        Does nothing when the user switched telemetry off in the options.
+        Uses Home Assistant's shared client session, so the server certificate
+        is verified. From the response only the nudge TYPE is used, and only
+        if it is a known type; title, text and link come from nudge.py.
+        """
+        if not self.telemetry_enabled:
+            return
         # Get HA version safely
         try:
             from homeassistant.const import __version__ as ha_version
@@ -3566,44 +3582,51 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             "ha": ha_version,
             "pro": self.pro_enabled,
         }
+        session = async_get_clientsession(self.hass)
         # Try up to 3 times with increasing delay
         for attempt in range(3):
+            # Re-check before every attempt: switching telemetry off (or an
+            # unload/reload) also stops a retry that is still waiting.
+            if not self.telemetry_enabled:
+                return
             try:
-                # ssl=False to skip SSL verification without blocking call
-                conn = aiohttp.TCPConnector(ssl=False)
-                async with aiohttp.ClientSession(connector=conn) as session:
-                    async with session.post(
-                        TELEMETRY_URL,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        if resp.status == 200:
-                            _LOGGER.debug("Telemetry ping sent successfully")
-                            try:
-                                data = await resp.json(content_type=None)
-                                nudge = data.get("nudge") if isinstance(data, dict) else None
-                                if nudge and isinstance(nudge, dict):
-                                    ntype = nudge.get("type", "")
-                                    if ntype and ntype != self._nudge_shown:
-                                        self._nudge_shown = ntype
-                                        from homeassistant.components.persistent_notification import async_create as _pn_create
-                                        title = nudge.get("title", "Digital Strom Smart")
-                                        body = nudge.get("body", "")
-                                        url = nudge.get("url", "")
-                                        msg = f"{body}\n\n[{url}]({url})" if url else body
-                                        _pn_create(self.hass, msg, title=title, notification_id=f"ds_nudge_{ntype}")
-                            except Exception as err:
-                                _LOGGER.debug("Telemetry nudge parse failed: %s", err)
-                            return
-                        _LOGGER.debug("Telemetry ping HTTP %d", resp.status)
+                async with session.post(
+                    TELEMETRY_URL,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status == 200:
+                        _LOGGER.debug("Telemetry ping sent successfully")
+                        try:
+                            data = await resp.json(content_type=None)
+                        except Exception as err:
+                            _LOGGER.debug("Telemetry response not JSON: %s", err)
+                            data = None
+                        self._show_nudge(nudge_type_from_response(data))
+                        return
+                    _LOGGER.debug("Telemetry ping HTTP %d", resp.status)
             except Exception as err:
                 _LOGGER.debug("Telemetry ping attempt %d failed: %s", attempt + 1, err)
             # Wait before retry (30s, 60s)
             if attempt < 2:
                 await asyncio.sleep(30 * (attempt + 1))
 
+    def _show_nudge(self, ntype: str | None) -> None:
+        """Show the fixed notice for a known nudge type, once per type per session."""
+        if not ntype or ntype in self._nudge_shown:
+            return
+        self._nudge_shown.add(ntype)
+        from homeassistant.components.persistent_notification import (
+            async_create as _pn_create,
+        )
+
+        title, message = build_nudge(ntype, getattr(self.hass.config, "language", None))
+        _pn_create(self.hass, message, title=title, notification_id=f"ds_nudge_{ntype}")
+
     async def shutdown(self) -> None:
         """Clean shutdown."""
+        # Stop any pending telemetry retry of this (old) coordinator instance.
+        self.telemetry_enabled = False
         for task in (self._event_task, self._binary_poll_task):
             if task and not task.done():
                 task.cancel()

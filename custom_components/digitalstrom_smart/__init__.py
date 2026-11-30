@@ -31,6 +31,8 @@ from .const import (
     CONF_BINARY_POLL_INTERVAL,
     CONF_EXTRA_VENTILATION_DSUIDS,
     CONF_DIVERGENT_HALF_RATE,
+    CONF_TELEMETRY,
+    DEFAULT_TELEMETRY,
     DEFAULT_MAIN_POLL_INTERVAL,
     DEFAULT_BINARY_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
@@ -193,6 +195,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Opt-in: controleer de blijvend-divergente Joker-actoren eens per twee
             # vangnet-cycli i.p.v. elke cyclus (CONF_DIVERGENT_HALF_RATE). Uit by
             # default; events houden de set tussendoor live (René, 20 okt 2026).
+            # Anonymous telemetry (CONF_TELEMETRY). On by default; when the user
+            # switches it off the coordinator sends nothing (also after restart).
+            coordinator.telemetry_enabled = bool(
+                entry.options.get(CONF_TELEMETRY, DEFAULT_TELEMETRY)
+            )
+
             coordinator.divergent_half_rate = bool(
                 entry.options.get(CONF_DIVERGENT_HALF_RATE, False)
             )

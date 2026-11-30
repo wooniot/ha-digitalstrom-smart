@@ -17,7 +17,8 @@ INTEGRATION_VERSION = "4.3.0-beta2"
 # Application name shown in dSS Configurator under registered applications
 DSS_APP_NAME = "WoonIoT HA Connect"
 
-# Telemetry endpoint (opt-in, anonymous)
+# Telemetry endpoint. On by default, the user can switch it off with
+# CONF_TELEMETRY in the options flow; then nothing is sent.
 TELEMETRY_URL = "https://ha-ds.internetist.nl/ha-ds/ping"
 
 # Pro license check endpoint
@@ -542,6 +543,12 @@ CONF_EXTRA_VENTILATION_DSUIDS = "extra_ventilation_dsuids"
 # default 600s dus ~20 min i.p.v. ~10). Uit by default: elke cyclus lezen, ongewijzigd
 # gedrag. Voorstel Rene, 20 okt 2026.
 CONF_DIVERGENT_HALF_RATE = "divergent_half_rate"
+
+# Anonymous usage ping. On by default with a real off switch in the options
+# flow. Separate key from the v3.2.1 "telemetry_enabled" toggle (lost in the
+# v3.3.0 rollback), so this option is always read fresh.
+CONF_TELEMETRY = "send_telemetry"
+DEFAULT_TELEMETRY = True
 
 # Vangnet-cap voor een overgeslagen 'akkoord'-actor (voorstel 3 / skip_runtime_read).
 # Een Joker-actor die isOn=true meldt, ongewijzigd is en NIET divergent, slaan we de
