@@ -115,6 +115,7 @@ After setup, go to the integration options to:
 - **Select zones** to include in Home Assistant
 - **Invert cover direction** if blinds/screens move the wrong way
 - **Enter Pro license key** to unlock advanced features
+- **Send anonymous usage statistics** (opt-in, off by default; see [Privacy & Telemetry](#privacy--telemetry))
 
 ## After a dSS firmware update (e.g. 1.19.13)
 
@@ -512,7 +513,11 @@ This is the 2.10.x development cycle rolled up into a single major release. High
 
 ## Privacy & Telemetry
 
-This integration sends a minimal anonymous ping to WoonIoT once at startup and every 24 hours. This helps us understand how many installations are active and which HA versions are in use.
+Telemetry is **opt-in and off by default**. Out of the box this integration sends nothing to WoonIoT.
+
+**Turning it on:** go to **Settings > Devices & Services > Digital Strom Smart > Configure** and enable *Send anonymous usage statistics (opt-in)*. Disable the same option to stop; the integration reloads on save and nothing is sent after that.
+
+**When enabled**, the integration sends one HTTPS POST to `https://ha-ds.internetist.nl/ha-ds/ping` at startup and then every 24 hours (up to 3 attempts per ping if the server is unreachable). The TLS certificate is verified through Home Assistant's shared HTTP client. The response is ignored: nothing from the server is shown in Home Assistant.
 
 **What is sent:**
 
@@ -525,11 +530,9 @@ This integration sends a minimal anonymous ping to WoonIoT once at startup and e
 | `dss_id` | First 8 characters of dSS machine ID | Pseudonymous |
 | `pro` | Pro license active (true/false) | No |
 
-The receiving server is `ha-ds.internetist.nl` (operated by WoonIoT BV, hosted in the EU). Your IP address is technically received by the server as part of every HTTP request. No data is sold or shared with third parties. Full details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
+The receiving server is `ha-ds.internetist.nl` (operated by Woon IoT BV, hosted in the EU). Your IP address is technically received by the server as part of every HTTP request. No data is sold or shared with third parties. Full details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
 
-**Opt out:** Go to **Settings → Devices & Services → Digital Strom Smart → Configure** and disable the *Send anonymous telemetry* toggle. No data will be sent after saving.
-
-> Note: Trial licenses require telemetry to be enabled. Paid Pro licenses work without telemetry.
+**Separate from telemetry: Pro license check.** Only if you enter a Pro license key, the integration validates it with `https://ha-ds.internetist.nl/ha-ds/license` at setup and every 6 hours, sending the key and the first 8 characters of the dSS machine ID. Without a key, no license request is made. The Free tier never contacts WoonIoT.
 
 ## Cyber Resilience Act (EU 2024/2847)
 

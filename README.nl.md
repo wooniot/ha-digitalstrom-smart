@@ -112,6 +112,7 @@ Ga na de installatie naar de integratie-opties om:
 - **Zones te selecteren** die je in Home Assistant wilt opnemen
 - **De rolluikrichting om te keren** als schermen de verkeerde kant op bewegen
 - **Je Pro-licentiesleutel in te voeren** om geavanceerde functies te ontgrendelen
+- **Anonieme gebruiksstatistieken te versturen** (opt-in, standaard uit; zie [Privacy & Telemetrie](#privacy--telemetrie))
 
 ## Na een dSS firmware-update (bijv. 1.19.13)
 
@@ -380,7 +381,11 @@ Let op: de betrouwbare SW-KL/Joker-status en de SW-UMR200-ventilatiefuncties ver
 
 ## Privacy & Telemetrie
 
-Deze integratie stuurt een minimale anonieme ping naar WoonIoT, eenmalig bij het opstarten en elke 24 uur. Dit helpt ons te begrijpen hoeveel installaties actief zijn en welke HA-versies in gebruik zijn.
+Telemetrie is **opt-in en staat standaard uit**. Zonder aanpassing stuurt deze integratie niets naar WoonIoT.
+
+**Aanzetten:** ga naar **Instellingen > Apparaten & Diensten > Digital Strom Smart > Configureren** en schakel *Anonieme gebruiksstatistieken versturen (opt-in)* in. Dezelfde optie uitzetten stopt het; de integratie herlaadt bij opslaan en verstuurt daarna niets meer.
+
+**Als het aan staat**, stuurt de integratie bij het opstarten en daarna elke 24 uur een HTTPS-POST naar `https://ha-ds.internetist.nl/ha-ds/ping` (maximaal 3 pogingen per ping als de server niet bereikbaar is). Het TLS-certificaat wordt gecontroleerd via de gedeelde HTTP-client van Home Assistant. Het antwoord wordt genegeerd: er wordt niets van de server in Home Assistant getoond.
 
 **Wat wordt verstuurd:**
 
@@ -395,9 +400,7 @@ Deze integratie stuurt een minimale anonieme ping naar WoonIoT, eenmalig bij het
 
 De ontvangende server is `ha-ds.internetist.nl` (beheerd door Woon IoT BV, gehost in de EU). Je IP-adres wordt technisch door de server ontvangen als onderdeel van elk HTTP-verzoek. Er worden geen gegevens verkocht of gedeeld met derden. Volledige details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
 
-**Afmelden:** Ga naar **Instellingen → Apparaten & Diensten → Digital Strom Smart → Configureren** en schakel de optie *Anonieme telemetrie versturen* uit. Na opslaan wordt er niets meer verstuurd.
-
-> Let op: proeflicenties vereisen ingeschakelde telemetrie. Betaalde Pro-licenties werken zonder telemetrie.
+**Los van telemetrie: Pro-licentiecontrole.** Alleen als je een Pro-licentiesleutel invult, controleert de integratie die bij het instellen en elke 6 uur via `https://ha-ds.internetist.nl/ha-ds/license`, met de sleutel en de eerste 8 tekens van het dSS-machine-ID. Zonder sleutel gaat er geen licentieverzoek uit. De gratis versie neemt nooit contact op met WoonIoT.
 
 ## Cyber Resilience Act (EU 2024/2847)
 

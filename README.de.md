@@ -112,6 +112,7 @@ Nach der Einrichtung können Sie in den Integrationsoptionen:
 - **Zonen auswählen**, die in Home Assistant eingebunden werden sollen
 - **Beschattungsrichtung umkehren**, falls Jalousien/Rollläden in die falsche Richtung fahren
 - **Pro-Lizenzschlüssel eingeben**, um erweiterte Funktionen freizuschalten
+- **Anonyme Nutzungsstatistiken senden** (Opt-in, standardmäßig aus; siehe [Datenschutz & Telemetrie](#datenschutz--telemetrie))
 
 ## Nach einem dSS-Firmware-Update (z. B. 1.19.13)
 
@@ -388,6 +389,29 @@ Hinweis: der zuverlässige SW-KL/Joker-Status und die SW-UMR200-Lüftungsfunktio
 - Erstveröffentlichung: zonenbasierte Beleuchtung, Beschattung, Szenen, Temperatursensoren, Energieüberwachung
 - Eventgesteuerte Architektur mit Echtzeit-Status-Updates
 - Lokale und Cloud-Verbindung
+
+## Datenschutz & Telemetrie
+
+Telemetrie ist **Opt-in und standardmäßig ausgeschaltet**. Ohne Ihr Zutun sendet diese Integration nichts an WoonIoT.
+
+**Einschalten:** **Einstellungen > Geräte & Dienste > Digital Strom Smart > Konfigurieren** und *Anonyme Nutzungsstatistiken senden (Opt-in)* aktivieren. Dieselbe Option deaktivieren beendet es; die Integration lädt beim Speichern neu und sendet danach nichts mehr.
+
+**Wenn eingeschaltet**, sendet die Integration beim Start und danach alle 24 Stunden einen HTTPS-POST an `https://ha-ds.internetist.nl/ha-ds/ping` (bis zu 3 Versuche pro Ping, falls der Server nicht erreichbar ist). Das TLS-Zertifikat wird über den gemeinsamen HTTP-Client von Home Assistant geprüft. Die Antwort wird ignoriert: Es wird nichts vom Server in Home Assistant angezeigt.
+
+**Was gesendet wird:**
+
+| Feld | Wert | Personenbezogen? |
+|------|------|------------------|
+| `v` | Integrationsversion | Nein |
+| `ha` | Home-Assistant-Version | Nein |
+| `zones` | Anzahl der Zonen (Ganzzahl) | Nein |
+| `devices` | Anzahl der Geräte (Ganzzahl) | Nein |
+| `dss_id` | Erste 8 Zeichen der dSS-Machine-ID | Pseudonym |
+| `pro` | Pro-Lizenz aktiv (true/false) | Nein |
+
+Der empfangende Server ist `ha-ds.internetist.nl` (betrieben von Woon IoT BV, gehostet in der EU). Ihre IP-Adresse wird technisch als Teil jeder HTTP-Anfrage empfangen. Es werden keine Daten verkauft oder an Dritte weitergegeben. Details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
+
+**Getrennt von der Telemetrie: Pro-Lizenzprüfung.** Nur wenn Sie einen Pro-Lizenzschlüssel eingeben, prüft die Integration ihn beim Einrichten und alle 6 Stunden über `https://ha-ds.internetist.nl/ha-ds/license` und sendet dabei den Schlüssel und die ersten 8 Zeichen der dSS-Machine-ID. Ohne Schlüssel erfolgt keine Lizenzanfrage. Die kostenlose Stufe kontaktiert WoonIoT nie.
 
 ## Cyber Resilience Act (EU 2024/2847)
 
