@@ -9,9 +9,8 @@ MANUFACTURER = "Digital Strom"
 INTEGRATION_AUTHOR = "Woon IoT BV"
 INTEGRATION_AUTHOR_ID = "MN-HJD-2026"
 INTEGRATION_URL = "https://github.com/wooniot/ha-digitalstrom-smart"
-# Alleen een TERUGVAL voor de telemetrie: de echte versie komt uit manifest.json
-# (zie coordinator._integration_version). Houd hem gelijk aan de manifest; de
-# controle in .github/workflows/validate.yml bewaakt dat.
+# Fallback only: the real version comes from manifest.json
+# (coordinator._integration_version). Keep in sync; validate.yml checks it.
 INTEGRATION_VERSION = "4.3.0-beta2"
 
 # Application name shown in dSS Configurator under registered applications
@@ -41,13 +40,9 @@ GROUP_COOLING = 9
 GROUP_VENTILATION = 10
 GROUP_WINDOW = 11
 GROUP_TEMP_CONTROL = 48
-# "Woningventilatie" (apartment/home ventilation). René (DS expert, 28 aug 2026,
-# bevestigd): de dSS kent groep 64 AUTOMATISCH toe zodra een SW-UMR200-poort in
-# de configurator op de blauwe Woningventilatie-functie wordt gezet. Zo'n uitgang
-# rapporteert in zijn device-groups géén GROUP_VENTILATION (10) maar wél 64 (naast
-# Joker 8) — zie de beta40 SEED-DIAG (groups=[8, 64]). Groep 64 is dus de
-# betrouwbare automatische marker voor een woningventilatie-uitgang en vervangt de
-# handmatige opt-in whitelist (die als vangnet blijft bestaan, leeg by default).
+# Home ventilation. The dSS assigns group 64 automatically when a SW-UMR200 output
+# is set to the blue home-ventilation function; such an output reports groups
+# [8, 64], not GROUP_VENTILATION (10). The manual whitelist stays as a fallback.
 GROUP_HOME_VENTILATION = 64
 
 GROUP_NAMES = {
@@ -91,22 +86,22 @@ SCENE_MIN = 0     # Off
 SCENE_STOP = 15   # Stop (covers, dimming)
 
 # Apartment-wide scenes: Presence
-SCENE_PRESENT = 71       # Coming home / Thuis
-SCENE_ABSENT = 72        # Leaving home / Afwezig
-SCENE_SLEEPING = 69      # Slapen
-SCENE_WAKEUP = 70        # Opstaan
+SCENE_PRESENT = 71       # Coming home
+SCENE_ABSENT = 72        # Leaving home
+SCENE_SLEEPING = 69      # Sleeping
+SCENE_WAKEUP = 70        # Wake up
 SCENE_STANDBY = 67       # Standby
-SCENE_DEEP_OFF = 68      # Diep uit
+SCENE_DEEP_OFF = 68      # Deep off
 
 # Apartment-wide scenes: Alarm & Safety
-SCENE_PANIC = 65         # Paniek
-SCENE_DOOR_BELL = 73     # Deurbel
+SCENE_PANIC = 65         # Panic
+SCENE_DOOR_BELL = 73     # Door bell
 SCENE_ALARM_1 = 74       # Alarm 1
 SCENE_ALARM_2 = 75       # Alarm 2
-SCENE_ALARM_3 = 76       # Alarm 3 (Brand)
+SCENE_ALARM_3 = 76       # Alarm 3 (Fire)
 SCENE_ALARM_4 = 77       # Alarm 4
-SCENE_FIRE = 76          # Brand (= Alarm 3)
-SCENE_RAIN = 85          # Regen bescherming
+SCENE_FIRE = 76          # Fire (= Alarm 3)
+SCENE_RAIN = 85          # Rain protection
 
 # Legacy alias
 SCENE_ALARM = 74
@@ -171,13 +166,11 @@ APARTMENT_SYSTEM_STATES = {
     "alarm4": {"name": "Alarm 4", "tkey": "alarm_4_active",  "device_class": "safety",   "icon": "mdi:alarm-light",     "bin_uid": "alarm_77"},
 }
 
-# User-triggerable system alarm scenes (Fire/Brand + Alarm 1-4). Per dS hoofd-
-# ontwikkeling: "fire is a scene call, scene calls work via api" — dus deze worden
-# afgevuurd met /json/apartment/callScene (NIET /json/state/set, dat wordt geweigerd).
-# Naast de READ-ONLY status-binary_sensor (APARTMENT_SYSTEM_STATES) krijgt elk hiervan
-# ook een SWITCH om te activeren. is_on leest de ECHTE /usr/states-waarde terug (key =
-# state-id), dus negeert de dSS een scene → de switch klapt meteen terug naar uit: eerlijke
-# feedback. scene = apartment-scene-nummer; tkey = bestaande switch-vertaalsleutel.
+# User-triggerable system alarm scenes (Fire + Alarm 1-4), fired via
+# /json/apartment/callScene (/json/state/set is rejected). Besides the read-only
+# status binary_sensor (APARTMENT_SYSTEM_STATES) each gets a SWITCH; is_on reads the
+# real /usr/states value (key = state id), so if the dSS ignores the scene the switch
+# falls back to off. scene = apartment scene number; tkey = switch translation key.
 APARTMENT_TRIGGER_SCENES = {
     "fire":   {"scene": SCENE_FIRE,    "tkey": "fire",    "icon": "mdi:fire"},
     "alarm":  {"scene": SCENE_ALARM_1, "tkey": "alarm_1", "icon": "mdi:alarm-light"},
@@ -223,14 +216,11 @@ SCENE_COVER_SUN_PROTECT = 11  # Sun protection position
 SCENE_COVER_WIND_PROTECT = 71  # Wind protection (fully open)
 
 # --- dS Area Scene Numbers ---
-# GEVERIFIEERD tegen de officiële dS scene-tabel (openHAB SceneEnum) + velddata
-# (GitHub #26) + melding #35. Elk area heeft precies één OFF- en één ON-scene op
-# zone/groep-niveau:
-#   Area 1: uit = 1, aan = 6 | Area 2: uit = 2, aan = 7
-#   Area 3: uit = 3, aan = 8 | Area 4: uit = 4, aan = 9
-# (scene 0 = hele zone uit, 5 = hele zone aan / preset 1.)
-# Er bestaan GEEN "Area x scene 1/2/3/4" — de vorige nummering (6/10/20/30 als
-# area-off) was fout en gaf verkeerde entity_id's (GitHub #35).
+# Per the official dS scene table (#26, #35): each area has exactly one OFF and
+# one ON scene at zone/group level:
+#   Area 1: off = 1, on = 6 | Area 2: off = 2, on = 7
+#   Area 3: off = 3, on = 8 | Area 4: off = 4, on = 9
+# (scene 0 = whole zone off, 5 = whole zone on / preset 1.)
 SCENE_AREA1_OFF = 1
 SCENE_AREA1_ON = 6
 SCENE_AREA2_OFF = 2
@@ -240,15 +230,12 @@ SCENE_AREA3_ON = 8
 SCENE_AREA4_OFF = 4
 SCENE_AREA4_ON = 9
 
-# --- dS Area aan/uit-scenes voor zone is_on-detectie ---
-# BEVESTIGD met velddata (Urs Frischknecht, GitHub #26, 28 jun 2026) en de
-# officiële dS scene-tabel: de fysieke schakelaar stuurt per area een ON- en
-# een OFF-scene. Dit is dezelfde nummering als de SCENE_AREA*-constanten
-# hierboven (nu gelijkgetrokken).
-AREA_ON_SCENES = {6: 1, 7: 2, 8: 3, 9: 4}   # scene -> area-index (area aan)
-AREA_OFF_SCENES = {1: 1, 2: 2, 3: 3, 4: 4}  # scene -> area-index (area uit)
+# --- dS area on/off scenes for zone is_on detection (#26) ---
+# Same numbering as the SCENE_AREA* constants above.
+AREA_ON_SCENES = {6: 1, 7: 2, 8: 3, 9: 4}   # scene -> area index (area on)
+AREA_OFF_SCENES = {1: 1, 2: 2, 3: 3, 4: 4}  # scene -> area index (area off)
 
-# Extended presets (Preset 10-44) — scene-nummers per dS scene-tabel.
+# Extended presets (Preset 10-44), scene numbers per the dS scene table.
 EXTENDED_PRESET_NAMES = {
     32: "Preset 10", 33: "Preset 11", 20: "Preset 12", 21: "Preset 13", 22: "Preset 14",
     34: "Preset 20", 35: "Preset 21", 23: "Preset 22", 24: "Preset 23", 25: "Preset 24",
@@ -260,8 +247,8 @@ EXTENDED_PRESET_NAMES = {
 # Excludes apartment-wide scenes (65+) which are handled separately
 ALL_ZONE_SCENES = [
     SCENE_OFF, SCENE_1, SCENE_2, SCENE_3, SCENE_4,     # Preset 0-4
-    SCENE_AREA1_OFF, SCENE_AREA2_OFF, SCENE_AREA3_OFF, SCENE_AREA4_OFF,  # Area 1-4 uit (1-4)
-    SCENE_AREA1_ON, SCENE_AREA2_ON, SCENE_AREA3_ON, SCENE_AREA4_ON,      # Area 1-4 aan (6-9)
+    SCENE_AREA1_OFF, SCENE_AREA2_OFF, SCENE_AREA3_OFF, SCENE_AREA4_OFF,  # Area 1-4 off (1-4)
+    SCENE_AREA1_ON, SCENE_AREA2_ON, SCENE_AREA3_ON, SCENE_AREA4_ON,      # Area 1-4 on (6-9)
     *EXTENDED_PRESET_NAMES.keys(),  # Preset 10-44
 ]
 
@@ -275,8 +262,7 @@ NAMED_SCENES = {
 }
 
 # Default names for area/extended scenes (used when dSS has no custom name).
-# Area scenes: elk area heeft één OFF (1-4) en één ON (6-9). GEVERIFIEERD
-# tegen de officiële dS scene-tabel + melding #35.
+# Area scenes: each area has one OFF (1-4) and one ON (6-9) scene (#35).
 AREA_SCENE_NAMES = {
     SCENE_AREA1_OFF: "Area 1 Off",
     SCENE_AREA2_OFF: "Area 2 Off",
@@ -326,23 +312,23 @@ SCENE_TRANSLATION_KEYS = {
     (GROUP_HEATING, SCENE_2): "heating_economy",
     (GROUP_HEATING, SCENE_3): "heating_night",
     (GROUP_HEATING, SCENE_4): "heating_holiday",
-    # Area scenes — elk area heeft één OFF (1-4) en één ON (6-9).
-    # Area 1 (uit=1, aan=6)
+    # Area scenes: each area has one OFF (1-4) and one ON (6-9).
+    # Area 1 (off=1, on=6)
     (GROUP_LIGHT, SCENE_AREA1_OFF): "light_area1_off",
     (GROUP_LIGHT, SCENE_AREA1_ON): "light_area1_on",
     (GROUP_SHADE, SCENE_AREA1_OFF): "shade_area1_off",
     (GROUP_SHADE, SCENE_AREA1_ON): "shade_area1_on",
-    # Area 2 (uit=2, aan=7)
+    # Area 2 (off=2, on=7)
     (GROUP_LIGHT, SCENE_AREA2_OFF): "light_area2_off",
     (GROUP_LIGHT, SCENE_AREA2_ON): "light_area2_on",
     (GROUP_SHADE, SCENE_AREA2_OFF): "shade_area2_off",
     (GROUP_SHADE, SCENE_AREA2_ON): "shade_area2_on",
-    # Area 3 (uit=3, aan=8)
+    # Area 3 (off=3, on=8)
     (GROUP_LIGHT, SCENE_AREA3_OFF): "light_area3_off",
     (GROUP_LIGHT, SCENE_AREA3_ON): "light_area3_on",
     (GROUP_SHADE, SCENE_AREA3_OFF): "shade_area3_off",
     (GROUP_SHADE, SCENE_AREA3_ON): "shade_area3_on",
-    # Area 4 (uit=4, aan=9)
+    # Area 4 (off=4, on=9)
     (GROUP_LIGHT, SCENE_AREA4_OFF): "light_area4_off",
     (GROUP_LIGHT, SCENE_AREA4_ON): "light_area4_on",
     (GROUP_SHADE, SCENE_AREA4_OFF): "shade_area4_off",
@@ -363,35 +349,23 @@ OUTDOOR_SENSOR_TRANSLATION_KEYS = {
 # --- Ventilation (SW-UMR200 outputs) ---
 # A SW-UMR200 always has exactly 2 outputs (offset 0 and 1). When an output
 # drives a ventilation unit, its running level is the raw relay output value
-# (getOutputValue, 0..255). René (DS expert, 27 aug 2026): treat >10% as ON,
+# (getOutputValue, 0..255). Treat >10% as ON,
 # <=10% as OFF, so a stationary ~5% rest level reads as OFF (the plain >0
 # actor logic would wrongly show ON). 10% of 255 = 25.5, so raw > 25 is ON.
 VENTILATION_ON_THRESHOLD_PCT = 10
 VENTILATION_OUTPUT_OFFSETS = (0, 1)
-# René (21 okt 2026): een callScene op de ventilatiegroep (10 of 64) is de
-# directe aanleiding voor een GERICHTE read van de UMR200-uitgangen in die zone,
-# i.p.v. tot maximaal één vangnet-cyclus te wachten (bij half-rate ~12 min, zoals
-# René op 21 okt mat: event 15:33:29, pas opgepikt 15:45:58). We lezen een paar
-# seconden NA het event (zodat de dSS de scène heeft uitgevoerd) alleen de
-# getState + getOutputValue van de UMR200-units in die zone en werken switch +
-# niveau meteen bij. Kost 1-2 reads per event; stand staat binnen enkele seconden
-# goed in HA. Wijzigingen zonder group-10-event blijven het vangnet als terugval.
+# A callScene on the ventilation group (10 or 64) triggers a targeted read of the
+# UMR200 outputs in that zone this many seconds later (after the dSS ran the
+# scene), instead of waiting for the safety-net cycle. 1-2 reads per event.
 VENT_EVENT_REFRESH_DELAY = 3
 UMR200_HW_MARKER = "UMR200"
-# René (28 aug 2026): in de praktijk beantwoordt niet elke UMR200-dsuid beide
-# offsets — getOutputValue offset=1 faalt structureel op single-output units
-# met een echte dS485-busfout (DS485d Socket Error -17 invalid parameter),
-# niet een onschuldige cache-miss. Na dit aantal opeenvolgende mislukkingen
-# per dsuid/offset wordt die combinatie voor de rest van de sessie
-# overgeslagen (self-healing bij herstart / structuurwijziging).
+# Not every UMR200 answers both offsets: offset=1 fails with a real dS485 bus
+# error on single-output units. After this many consecutive failures per
+# dsuid/offset the combination is skipped for the rest of the session.
 UMR200_OFFSET_FAIL_LIMIT = 3
-# René (19 okt 2026): de fout "invalid parameter" (DS485d Socket Error -17) is
-# geen transient maar structureel — dat relaiskanaal bestaat niet op deze unit.
-# Zo'n offset wordt daarom METEEN geblokkeerd (één mislukking i.p.v.
-# UMR200_OFFSET_FAIL_LIMIT). De blacklist wordt bovendien persistent bewaard via
-# homeassistant.helpers.storage.Store, zodat de seed-poll na een herstart meteen
-# weet welke offsets dood zijn (anders faalde offset=1 op elke single-output unit
-# opnieuw één cyclus per herstart, ~3,6s/call op de live ds485-bus).
+# "invalid parameter" (DS485d Socket Error -17) is structural: the relay channel
+# does not exist, so the offset is blocked after one failure and persisted
+# (Store), so the seed poll skips it after a restart too.
 DS485_INVALID_PARAMETER_MARKER = "invalid parameter"
 UMR200_BAD_OFFSETS_STORE_VERSION = 1
 
@@ -464,39 +438,23 @@ POLL_INTERVAL_ENERGY = 30        # kept for backwards compat
 POLL_INTERVAL_TEMPERATURE = 300  # 5 min for temp control values
 # Binary-input fallback poll. Motion/contact/door changes already arrive in
 # real time via the stateChange event long-poll (_process_event); this loop is
-# only a reconciliation vangnet for events missed during a reconnect. It runs a
-# FULL apartment/getDevices each cycle, so it is the dominant steady-state dSS
-# request stream — one every 5s was ~17k calls/day and slowed the dSS on larger
-# installs (René, 25 aug 2026). Default relaxed to 30s (matches the main cycle);
+# only a reconciliation safety net for events missed during a reconnect. It runs a
+# FULL apartment/getDevices each cycle (the dominant steady-state dSS request
+# stream), so the default is 30s (matches the main cycle);
 # events keep the fast path instant. User-tunable via the integration options.
 POLL_INTERVAL_BINARY = 30        # fallback reconcile for binary inputs
 
-# Vangnet-cadans voor de twee zwaarste per-cyclus-blokken: de Joker-ACTOR
-# live-confirm (getState + getOutputValue per actor, tot ~2×N calls) en de
-# per-zone climate-status-poll (getTemperatureControlStatus per zone, ~N calls).
-# BEIDE zijn puur vangnet — callScene-/stateChange-events houden switch en
-# klimaatstatus tussendoor live. Ze hoeven dus niet elke 30s-hoofdcyclus mee;
-# 1×/min is ruim voldoende en halveert hun dSS-last op grotere installs
-# (René, 26 aug 2026). Op de default 30s-hoofdpoll valt dit op elke twééde cyclus.
-#
-# VERVALLEN (René, 19 okt 2026): de oude drempel _vangnet_due_threshold
-# (= POLL_INTERVAL_VANGNET − main_poll_interval/2 = 45s) ging ervan uit dat een
-# hoofdcyclus ~30s duurt. In de praktijk duurt een volledige update 70–200s, en
-# omdat de DataUpdateCoordinator cycli serieel draait (wacht tot de vorige klaar
-# is), is de tijd sinds de vorige run altijd > 45s. Daardoor liep het vangnet
-# alsnog ELKE cyclus. Opgelost met vaste absolute intervallen hieronder, los van
-# de hoofdpoll-duur. POLL_INTERVAL_VANGNET blijft alleen voor compat.
-POLL_INTERVAL_VANGNET = 60       # (vervallen) joker-actor confirm + climate-status vangnet
+# Deprecated, kept for compatibility only; superseded by the fixed intervals below.
+POLL_INTERVAL_VANGNET = 60
 
-# Vangnet-intervallen (seconden). Events houden deze waarden tussendoor live;
-# deze poll is puur het vangnet voor gemiste events. Vast absoluut interval,
-# onafhankelijk van hoe lang een hoofdcyclus daadwerkelijk duurt.
+# Safety-net intervals (seconds) for the Joker actuator confirm and the per-zone
+# climate status poll. Events keep these values live; this poll only catches
+# missed events. Fixed absolute interval, independent of main cycle duration.
 JOKER_CONFIRM_INTERVAL = 600     # getState + getOutputValue per joker-actor
 CLIMATE_CONFIRM_INTERVAL = 600   # getTemperatureControlStatus per zone
 
-# Parallellisme-limiet voor de per-(zone,groep) uitleeslussen bij setup
-# (getReachableScenes + getLastCalledScene). Beperkt het aantal gelijktijdige
-# dSS-calls zodat de bus bij start niet overbelast raakt (René, 19 okt 2026).
+# Concurrency limit for the per-(zone, group) setup reads (getReachableScenes +
+# getLastCalledScene), so the bus is not overloaded at startup.
 STARTUP_FETCH_CONCURRENCY = 3
 
 # Bounds for the user-configurable poll intervals (Options flow).
@@ -531,17 +489,11 @@ CONF_BINARY_POLL_INTERVAL = "binary_poll_interval"
 # are configured outside the dS Ventilation colour group (e.g. as Joker/black).
 # These are treated as ventilation outputs regardless of their colour group.
 # CSV of dsuids. Empty by default → strict GROUP_VENTILATION gate stays in force.
-# René (28 aug 2026): his "Overloop Ventilatie" UMR200 outputs are Joker-config.
 CONF_EXTRA_VENTILATION_DSUIDS = "extra_ventilation_dsuids"
 
-# Opt-in: controleer de BLIJVEND-divergente Joker-actoren (getState.isOn=true terwijl
-# de relais-output fysiek 0 is -- een structureel fenomeen van de dSS-API) nog maar
-# eens per TWEE vangnet-cycli i.p.v. elke cyclus. Deze set wordt al via events live
-# gehouden; de getOutputValue-read per actor (~2,6 s) is puur vangnet. Halveert de
-# gemiddelde vangnet-last van die set, met als prijs dat een via events GEMISTE
-# omschakeling na maximaal ~2x het vangnet-interval wordt hersteld i.p.v. 1x (bij de
-# default 600s dus ~20 min i.p.v. ~10). Uit by default: elke cyclus lezen, ongewijzigd
-# gedrag. Voorstel Rene, 20 okt 2026.
+# Opt-in: check persistently divergent Joker actuators (isOn=true while the relay
+# output is 0, a dSS-API quirk) every second safety-net cycle instead of every cycle.
+# Events keep them live; a missed switch is corrected after up to ~2x the interval.
 CONF_DIVERGENT_HALF_RATE = "divergent_half_rate"
 
 # Anonymous usage ping. On by default with a real off switch in the options
@@ -550,19 +502,15 @@ CONF_DIVERGENT_HALF_RATE = "divergent_half_rate"
 CONF_TELEMETRY = "send_telemetry"
 DEFAULT_TELEMETRY = True
 
-# Vangnet-cap voor een overgeslagen 'akkoord'-actor (voorstel 3 / skip_runtime_read).
-# Een Joker-actor die isOn=true meldt, ongewijzigd is en NIET divergent, slaan we de
-# getOutputValue-read voor over en houden resolved=is_on (AAN). Omdat de dSS-API bij een
-# fysiek uitgeschakelde actor isOn=true kan blijven melden, zou zo'n actor zonder isOn-
-# wijziging onbeperkt op AAN blijven staan. Forceer daarom een echte read na maximaal
-# dit aantal opeenvolgende overslagen (bij de default 600s-vangnet ~30 min). Voorstel
-# René, 20 okt 2026. Een callScene-event op de zone reset de teller eveneens.
+# Skip cap for an agreeing actuator (skip_runtime_read): a Joker actuator reporting
+# isOn=true, unchanged and not divergent skips its getOutputValue read. The dSS can
+# keep reporting isOn=true for a physically off actuator, so force a real read after
+# this many consecutive skips. A callScene event on the zone also resets the counter.
 MAX_JOKER_SKIP_CYCLES = 3
 
-# Lage skip-cap voor ventilatie-UMR200's (René, 22 okt 2026, punt 2). Vent-units
-# vallen weer onder de overslaregel (korte rondes ~1 s i.p.v. ~14,5 s), maar slaan
-# hooguit 1 vangnet-ronde over zodat een wijziging ZONDER event max ~2x het vangnet-
-# interval (~20 min) oud is. Het group-10/64-event blijft de snelle weg (seconden).
+# Lower skip cap for ventilation UMR200s: at most one skipped safety-net round, so a
+# change without an event is at most ~2x the interval old. The group-10/64 event
+# remains the fast path.
 VENT_MAX_SKIP_CYCLES = 1
 
 # --- Platforms ---
@@ -618,16 +566,14 @@ SKIP_USER_STATES = {
     # NOT in APARTMENT_ENV_STATES, so it is intentionally left out here and
     # handled by the stable platform choice in user_states.py instead.
     "daynight", "twilight", "daylight", "holiday",
-    # twilight_state / daylight_state geven dezelfde informatie als de vaste
-    # env-sensoren Schemering (twilight) en Daglicht (daylight) hierboven en zijn
-    # dus dubbel — overslaan en hun oude registratie opruimen (René, 10 nov 2026).
+    # twilight_state / daylight_state duplicate the fixed twilight/daylight env
+    # sensors above: skip them and clean up their old registration.
     "twilight_state", "daylight_state",
 }
 
-# Leesbare labels voor apartment-user-states die anders een rauwe technische
-# sleutel als naam tonen. Elke sleutel die hier niet staat valt in
-# friendly_state_name() terug op een opgeschoonde naam (underscores -> spaties,
-# hoofdletters), zodat geen enkele entiteit nog een underscore toont (René, 10 nov 2026).
+# Readable labels for apartment user states that would otherwise show a raw key.
+# Keys not listed fall back to friendly_state_name() (underscores -> spaces,
+# capitalised). Values are Dutch on purpose: these are the dS state names.
 USER_STATE_LABELS = {
     "daynight_indoors":    "Dag/nacht binnen",
     "heating_system":      "Verwarmingssysteem",

@@ -46,8 +46,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    DOMAIN, MANUFACTURER, CONF_ENABLED_ZONES, GROUP_TEMP_CONTROL,
-    GROUP_LIGHT, GROUP_SHADE,
+    DOMAIN, MANUFACTURER, CONF_ENABLED_ZONES, GROUP_LIGHT, GROUP_SHADE,
     SENSOR_TEMPERATURE, SENSOR_HUMIDITY, SENSOR_BRIGHTNESS, SENSOR_CO2,
     SENSOR_ACTIVE_POWER, SENSOR_ACTIVE_ENERGY,
     OUTDOOR_SENSOR_TRANSLATION_KEYS, DEVICE_SENSOR_TRANSLATION_KEYS,
@@ -157,8 +156,8 @@ async def async_setup_entry(
     enabled_zones = entry.data.get(CONF_ENABLED_ZONES, [])
     dss_id = coordinator.dss_id
 
-    # HA 2027.8.0 verwijdert het lazy `via_device`-tuple; we resolven de
-    # parent-devices nu zelf via het device-registry en geven hun `.id` mee.
+    # HA 2027.8.0 removes the lazy `via_device` tuple: resolve the parent
+    # devices via the device registry here and pass their `.id`.
     dev_reg = dr.async_get(hass)
     apartment_device_id = dev_reg.async_get_or_create(
         config_entry_id=entry.entry_id,
@@ -168,8 +167,8 @@ async def async_setup_entry(
         model="dSS",
     ).id
 
-    # Zone-devices worden elders al via plain `identifiers` aangemaakt; cache hun
-    # id per zone_id zodat we async_get_or_create niet per device aanroepen.
+    # Zone devices are created elsewhere via plain `identifiers`; cache their id
+    # per zone_id to avoid an async_get_or_create call per device.
     _zone_device_ids: dict[int, str] = {}
 
     def _zone_device_id(zone_id: int, zone_name: str) -> str:
@@ -231,10 +230,10 @@ async def async_setup_entry(
                 entities.append(
                     DigitalStromHeatingOutputSensor(coordinator, zone_id, zone_info)
                 )
-            # Regelwaarde (signed): negatief = koelvraag, positief = verwarmvraag.
-            # Aanmaken voor échte klimaatzones (temp óf regelwaarde aanwezig) — zo
-            # verschijnt 'ie ook in koelmodus, maar NIET voor niet-klimaatzones die
-            # has_temp_control via een losse temperatuurmeting passeren.
+            # Control value (signed): negative = cooling, positive = heating demand.
+            # Only for real climate zones (temperature or control value present), so
+            # it also appears in cooling mode but not for zones that only pass
+            # has_temp_control through a standalone temperature reading.
             if (
                 coordinator.get_current_temperature(zone_id) is not None
                 or coordinator.get_control_value(zone_id) is not None
@@ -255,17 +254,14 @@ async def async_setup_entry(
         zone_id = dev.get("zone_id")
         if enabled_zones and zone_id not in enabled_zones:
             continue
-        zone_name = dev.get("zone_name", "")
-        dev_name = dev.get("name", "")
         for sensor in dev.get("sensors", []):
             stype = sensor.get("type", -1)
             if stype not in DEVICE_SENSOR_MAP:
                 continue
             sensor_config = DEVICE_SENSOR_MAP[stype]
-            # Per-device vermogen/energie (SW-zwarte klemmen) wordt NIET meer als sensor
-            # aangemaakt: live uitlezen (getSensorValue2) verstoort de dSM-metering, en via
-            # events komen er nauwelijks waarden binnen → lege/nutteloze sensoren. Het
-            # per-circuit (dSM) vermogen/energie blijft wél. (Verzoek René, 12 jun 2026.)
+            # No per-device power/energy sensors: polling them (getSensorValue2)
+            # disturbs dSM metering and events rarely carry values. Per-circuit (dSM)
+            # power/energy is kept.
             if stype in (SENSOR_ACTIVE_POWER, SENSOR_ACTIVE_ENERGY):
                 continue
             if sensor_config.get("per_device"):
@@ -325,7 +321,7 @@ async def async_setup_entry(
     # Configurator timers/klokken are exposed as switch entities only
     # (one entity per timer to avoid duplicated sensor+switch pairs).
 
-    # --- PRO: SW-UMR200 ventilation level (%) per output (Pro-only, advies René) ---
+    # --- PRO: SW-UMR200 ventilation level (%) per output ---
     # The raw relay level (0..255) as a 0-100% value, so a dashboard can show
     # the actual ventilation level next to the on/off status (binary_sensor).
     for dev in (coordinator.get_umr200_devices() if coordinator.pro_enabled else []):
@@ -333,16 +329,13 @@ async def async_setup_entry(
         if enabled_zones and zone_id not in enabled_zones:
             continue
         for offset in VENTILATION_OUTPUT_OFFSETS:
-            # Offset 0 (de primaire ventilatie-uitgang) wordt ALTIJD aangemaakt,
-            # ook als de seed-poll nog geen waarde had: anders blijft de entiteit na
-            # een herstart permanent "niet beschikbaar" (René, 21 okt 2026, punt 4).
-            # De waarde vult zich op de eerstvolgende poll/event. Voor de optionele
-            # tweede uitgang (offset>0) blijft gelden: alleen aanmaken als de dSS er
-            # daadwerkelijk een niveau voor rapporteerde (geen fantoom-entiteit).
+            # Offset 0 (primary output) is always created, even without a seed value,
+            # so the entity does not stay unavailable after a restart. Offset > 0 only
+            # when the dSS reported a level for it (no phantom entities).
             if offset != 0 and coordinator.get_ventilation_output(dev["dsuid"], offset) is None:
                 _LOGGER.debug(
-                    "UMR200 %s (%s): geen output op offset=%d bij seed-poll — "
-                    "sla ventilatieniveau-entiteit voor deze uitgang over",
+                    "UMR200 %s (%s): no output at offset=%d in seed poll — "
+                    "skipping ventilation level entity for this output",
                     dev["dsuid"][:12], dev.get("name", ""), offset,
                 )
                 continue
@@ -432,7 +425,7 @@ class DigitalStromActiveSceneSensor(CoordinatorEntity, SensorEntity):
     The dSS keeps the last-called scene per zone/group; the coordinator tracks
     it from callScene events and getLastCalledScene. This sensor surfaces that
     as a readable name (e.g. "Scene 1", "All off", or a user-named scene), so a
-    user can see the physical scene state next to the on/off state (René, #idea).
+    user can see the physical scene state next to the on/off state.
     """
 
     _attr_has_entity_name = True
@@ -616,9 +609,11 @@ class DigitalStromHeatingOutputSensor(CoordinatorEntity, SensorEntity):
 
 
 class DigitalStromControlValueSensor(CoordinatorEntity, SensorEntity):
-    """Zone-regelwaarde (signed) uit de dSS temperatuurregeling: NEGATIEF = koelvraag,
-    POSITIEF = verwarmvraag, grootte = intensiteit (vloerklep-aansturing). Werkt ook in
-    koelmodus, waar een setpoint ontbreekt. Ruwe waarde — schaal wordt later bepaald."""
+    """Signed zone control value from the dSS temperature control.
+
+    Negative = cooling demand, positive = heating demand, magnitude = intensity
+    (valve drive). Also works in cooling mode, where no setpoint exists. Raw value.
+    """
 
     _attr_has_entity_name = True
     _attr_state_class = SensorStateClass.MEASUREMENT

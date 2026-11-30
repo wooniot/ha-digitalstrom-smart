@@ -5,8 +5,7 @@ Bridge that contains only what is useful in the Apple Home app:
   - the zone light per room (on/off/dim, real state);
   - the mood switches per room (named dS scenes with real state, switch.py);
   - optionally the room thermostats (climate, Pro).
-No scene buttons, no per-device entities: Apple Home stays clear
-(Marijn, 23 nov 2026: "geen stortvloed aan knoppen").
+No scene buttons, no per-device entities: Apple Home stays clear.
 
 It drives Home Assistant's own HomeKit config and options flows, exactly as a
 user would in the UI, so nothing HomeKit-internal is touched. The first run

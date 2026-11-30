@@ -52,13 +52,10 @@ from . import (  # noqa: F401
 
 _LOGGER = logging.getLogger(__name__)
 
-# Harde bovengrens op de setup van de config entry. async_setup_entry wachtte
-# voorheen onbeperkt op connect/structure/first_refresh; viel één van die calls
-# stil (dSS herstart, ds485-bus nog niet klaar), dan bleef HA minutenlang
-# "Waiting for integrations" tonen zonder enige logregel — René zag 46 min
-# stilte (19 okt 2026). Met deze time-out eindigt setup gegarandeerd en laat
-# ConfigEntryNotReady HA het netjes opnieuw proberen met backoff. Ruim boven de
-# normale 10 s - 2 min, ver onder de waargenomen hang.
+# Hard upper bound on config entry setup. A stalled connect/structure/first
+# refresh (dSS restarting, ds485 bus not ready) would otherwise block HA's
+# "Waiting for integrations" silently; ConfigEntryNotReady retries with backoff.
+# Well above the normal 10 s - 2 min.
 SETUP_TIMEOUT = 240
 
 
@@ -84,13 +81,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Digital Strom Smart from a config entry."""
     hass.data.setdefault(DOMAIN, {})
 
-    # René (19 okt 2026): markeer begin en einde van de setup met een INFO-regel
-    # plus duur. Bij de herstart van 19:48 kwam er geen "Connected to dSS" en geen
-    # "Waiting for integrations" -- zonder deze markers was niet te zien of
-    # async_setup_entry ueberhaupt liep of waar hij bleef hangen.
+    # INFO markers for setup start/end (with duration) to see where setup hangs.
     _t0 = _time.monotonic()
     _LOGGER.info(
-        "Digital Strom setup gestart (host %s)", entry.data.get(CONF_HOST, "?")
+        "Digital Strom setup started (host %s)", entry.data.get(CONF_HOST, "?")
     )
 
     # Create API client (local connection only)
@@ -100,10 +94,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         app_token=entry.data[CONF_APP_TOKEN],
     )
 
-    # Harde time-out om het kritieke setup-pad (connect, structuur, eerste
-    # refresh, entiteit-bepalende fetches). Valt een van die stappen stil, dan
-    # breekt de time-out de setup af en laat ConfigEntryNotReady HA het netjes
-    # opnieuw proberen i.p.v. 46 min stil te blijven hangen (René, 19 okt 2026).
+    # Hard timeout around the critical setup path (connect, structure, first
+    # refresh, entity-defining fetches); on expiry HA retries via ConfigEntryNotReady.
     _setup_timeout = asyncio.timeout(SETUP_TIMEOUT)
     try:
         async with _setup_timeout:
@@ -192,22 +184,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     ", ".join(sorted(coordinator.extra_ventilation_dsuids)),
                 )
 
-            # Opt-in: controleer de blijvend-divergente Joker-actoren eens per twee
-            # vangnet-cycli i.p.v. elke cyclus (CONF_DIVERGENT_HALF_RATE). Uit by
-            # default; events houden de set tussendoor live (René, 20 okt 2026).
             # Anonymous telemetry (CONF_TELEMETRY). On by default; when the user
             # switches it off the coordinator sends nothing (also after restart).
             coordinator.telemetry_enabled = bool(
                 entry.options.get(CONF_TELEMETRY, DEFAULT_TELEMETRY)
             )
 
+            # Opt-in (CONF_DIVERGENT_HALF_RATE): check persistently divergent Joker
+            # actuators every second safety-net cycle; events keep them live meanwhile.
             coordinator.divergent_half_rate = bool(
                 entry.options.get(CONF_DIVERGENT_HALF_RATE, False)
             )
             if coordinator.divergent_half_rate:
                 _LOGGER.info(
-                    "Half-rate vangnet voor blijvend-divergente Joker-actoren AAN "
-                    "(opt-in): set wordt eens per twee vangnet-cycli gelezen"
+                    "Half-rate safety net for persistently divergent Joker actuators ON "
+                    "(opt-in): set is read every second safety-net cycle"
                 )
 
             # Check Pro license. Store the key + entry id on the coordinator so it can
@@ -234,36 +225,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # (e.g. license unbound after a firmware update). Cleared when valid.
             sync_pro_issue(hass, entry.entry_id, bool(pro_key), coordinator.pro_enabled)
 
-            # René (19 okt 2026): laad de persistente UMR200 dode-offset-blacklist vóór de
-            # eerste refresh, zodat de seed-poll meteen weet welke getOutputValue-offsets
-            # structureel falen (invalid parameter) en die niet opnieuw op de ds485-bus zet.
+            # Load the persisted UMR200 dead-offset blacklist before the first refresh,
+            # so the seed poll does not put known-invalid offsets on the ds485 bus again.
             await coordinator.async_load_bad_offsets()
 
             # Initial data fetch
             await coordinator.async_config_entry_first_refresh()
 
-            # --- Alleen de uitlezingen die bepalen WELKE entiteiten bestaan, lopen
-            # synchroon vóór het forwarden van de platforms. Alle overige (waarde-)
-            # uitlezingen gaan naar een achtergrondtaak (zie async_startup_fetches),
-            # zodat de setup van de config entry binnen 1-2 min klaar is en HA niet
-            # minutenlang "Waiting for integrations to complete setup" toont.
-            # (René, 19 okt 2026 -- diagnose trage setup bij herstart.)
-            #
-            # Let op: scènenamen, user actions/states, custom states en timed events
-            # worden door de platforms uitgelezen om de BIJBEHORENDE entiteiten AAN TE
-            # MAKEN (scene/button/switch/binary_sensor/sensor). Als die pas na het
-            # forwarden binnenkomen, ontbreken die entiteiten tot een reload -- dus die
-            # vier blijven bewust op het kritieke pad. De zware per-(zone,groep) lus in
-            # fetch_scene_names is daarom geparallelliseerd i.p.v. verplaatst.
+            # Only the reads that decide WHICH entities exist run before the platforms
+            # are forwarded; value reads run in the background (async_startup_fetches).
+            # Scene names, user actions/states, custom states and timed events create
+            # entities, so they must stay on the critical path.
 
-            # Scene names (gates scene entities) -- best-effort, geparallelliseerd.
+            # Scene names (gates scene entities) -- best-effort, parallelised.
             try:
                 await coordinator.fetch_scene_names()
             except Exception as err:
                 _LOGGER.warning("Scene name fetch failed (non-fatal): %s", err)
 
-            # User Defined Actions/States + custom states + timed events -- bepalen
-            # welke button/switch/binary_sensor/sensor-entiteiten bestaan.
+            # User Defined Actions/States + custom states + timed events -- decide
+            # which button/switch/binary_sensor/sensor entities exist.
             try:
                 await coordinator.fetch_user_actions()
             except Exception as err:
@@ -281,27 +262,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception as err:
                 _LOGGER.warning("Timed events fetch failed (non-fatal): %s", err)
     except TimeoutError as err:
-        # asyncio.timeout vuurt TimeoutError (sinds 3.11 == asyncio.TimeoutError).
-        # LET OP: een interne aiohttp-request-time-out (15 s per call) gooit óók
-        # TimeoutError. Alleen als ONS setup-budget echt verlopen is (expired())
-        # melden we "setup overschreed 240 s"; anders was het een korte interne
-        # time-out die we niet als het volle budget mogen rapporteren (bevinding
-        # externe code-review, 19 okt 2026). Beide gevallen -> ConfigEntryNotReady
-        # zodat HA opnieuw probeert.
+        # An internal aiohttp request timeout also raises TimeoutError; only report
+        # the full setup budget when it actually expired. Both cases retry.
         await api.close()
         if _setup_timeout.expired():
             _LOGGER.warning(
-                "Digital Strom setup overschreed %d s en is afgebroken -- HA probeert "
-                "het zo opnieuw (host %s)", SETUP_TIMEOUT, entry.data.get(CONF_HOST, "?"),
+                "Digital Strom setup exceeded %d s and was aborted -- HA will "
+                "retry shortly (host %s)", SETUP_TIMEOUT, entry.data.get(CONF_HOST, "?"),
             )
             raise ConfigEntryNotReady(
                 f"dSS setup did not complete within {SETUP_TIMEOUT}s"
             ) from err
         _LOGGER.warning(
-            "Interne time-out tijdens dSS setup (host %s) -- HA probeert het zo "
-            "opnieuw: %r", entry.data.get(CONF_HOST, "?"), err, exc_info=True,
+            "Internal timeout during dSS setup (host %s) -- HA will retry "
+            "shortly: %r", entry.data.get(CONF_HOST, "?"), err, exc_info=True,
         )
-        raise ConfigEntryNotReady(f"Time-out tijdens dSS setup: {err!r}") from err
+        raise ConfigEntryNotReady(f"Timeout during dSS setup: {err!r}") from err
 
     # Store
     hass.data[DOMAIN][entry.entry_id] = {
@@ -310,7 +286,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     # Clean shutdown on HA stop
-    async def _shutdown(event):
+    async def _shutdown(_event):
         await coordinator.shutdown()
 
     entry.async_on_unload(
@@ -326,12 +302,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # as fixed env binary_sensors). They are skipped before any platform is asked
     # for them, so the duplicate-cleanup in user_state_platform() never reaches
     # them and their old ds_{dss_id}_userstate_{name} entity stays orphaned. Must
-    # run BEFORE the platforms are forwarded. Idempotent (René, 9 nov 2026).
+    # run BEFORE the platforms are forwarded. Idempotent.
     cleanup_skipped_user_states(hass, dss_id)
-    # Ook verweesde apartment-user/custom-states opruimen die de dSS niet meer
-    # levert (bv. een state die naar een echte zone-sensor verhuisde). Geguard op
-    # de live set, dus een mislukte fetch wist nooit levende entiteiten
-    # (René, 10 nov 2026).
+    # Also drop orphaned apartment user/custom states the dSS no longer provides.
+    # Guarded on the live set, so a failed fetch never removes live entities.
     cleanup_orphaned_apartment_states(hass, entry.entry_id, dss_id, coordinator)
 
     # Forward to platforms
@@ -340,12 +314,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         platforms.extend(PLATFORMS_PRO)
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
 
-    # Best-effort waarde-uitlezingen (zone-scènestand, device-sensoren, per-circuit
-    # vermogen, climate) NU op de achtergrond — de entiteiten bestaan al en krijgen
-    # hun waarde enkele seconden later (async_startup_fetches port daarna de
-    # listeners). Die taak start óók de event-listener, bewust ná de startup-seed,
-    # zodat een seed geen vers event overschrijft. Dit haalt de minuten durende
-    # seed-lussen van het kritieke setup-pad af (René, 19 okt 2026).
+    # Best-effort value reads (zone scene state, device sensors, circuit power,
+    # climate) in the background; the entities already exist. This task also starts
+    # the event listener, after the seed, so a seed never overwrites a fresh event.
     entry.async_create_background_task(
         hass, coordinator.async_startup_fetches(),
         f"{DOMAIN}_startup_fetches",
@@ -355,8 +326,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _register_services(hass)
 
     _LOGGER.info(
-        "Digital Strom setup klaar in %.1f s (host %s); waarde-seed + events lopen "
-        "nu op de achtergrond", _time.monotonic() - _t0, entry.data.get(CONF_HOST, "?"),
+        "Digital Strom setup done in %.1f s (host %s); value seed + events now "
+        "running in the background", _time.monotonic() - _t0, entry.data.get(CONF_HOST, "?"),
     )
     return True
 
@@ -392,11 +363,11 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_call_scene(call: ServiceCall) -> None:
         zone_id = call.data["zone_id"]
         group = call.data.get("group", 1)
-        scene = call.data["scene_number"]
+        scene_number = call.data["scene_number"]
         force = call.data.get("force", False)
         for entry_data in hass.data[DOMAIN].values():
             try:
-                await entry_data["api"].call_scene(zone_id, group, scene, force=force)
+                await entry_data["api"].call_scene(zone_id, group, scene_number, force=force)
             except DigitalStromApiError as err:
                 _LOGGER.error("call_scene failed: %s", err)
 
@@ -417,14 +388,14 @@ def _register_services(hass: HomeAssistant) -> None:
         """Save current output values as a scene. PRO."""
         zone_id = call.data["zone_id"]
         group = call.data.get("group", 1)
-        scene = call.data["scene_number"]
+        scene_number = call.data["scene_number"]
         for entry_data in hass.data[DOMAIN].values():
             coordinator = entry_data["coordinator"]
             if not coordinator.pro_enabled:
                 _LOGGER.warning("Save scene requires Pro license")
                 return
             try:
-                await entry_data["api"].save_scene(zone_id, group, scene)
+                await entry_data["api"].save_scene(zone_id, group, scene_number)
             except DigitalStromApiError as err:
                 _LOGGER.error("save_scene failed: %s", err)
 

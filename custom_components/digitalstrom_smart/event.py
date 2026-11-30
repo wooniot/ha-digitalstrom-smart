@@ -71,8 +71,8 @@ async def async_setup_entry(
     uid_prefix = f"ds_{dss_id}_{_UNIQUE_PREFIX}"
     known: set[str] = set()
 
-    # HA 2027.8.0 verwijdert het lazy `via_device`-tuple; resolve de parent
-    # (het dSS/apartment-device) nu zelf en geef zijn `.id` mee aan de entiteiten.
+    # HA 2027.8.0 removes the lazy `via_device` tuple: resolve the parent
+    # (dSS/apartment device) here and pass its `.id` to the entities.
     dev_reg = dr.async_get(hass)
     apartment_device_id = dev_reg.async_get_or_create(
         config_entry_id=entry.entry_id,

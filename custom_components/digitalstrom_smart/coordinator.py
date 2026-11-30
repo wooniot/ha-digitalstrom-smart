@@ -74,8 +74,6 @@ from .const import (
     TELEMETRY_URL,
     PRESENCE_SCENE_NUMBERS,
     ALARM_SCENE_NUMBERS,
-    SCENE_PRESENT,
-    SCENE_RAIN,
     USER_ACTION_SOURCE,
     SKIP_USER_STATES,
     USER_STATE_LABELS,
@@ -89,16 +87,14 @@ _LOGGER = logging.getLogger(__name__)
 # Groups for which we create scene entities
 SCENE_GROUPS = (GROUP_LIGHT, GROUP_SHADE, GROUP_HEATING)
 
-# René (26 okt 2026): een globale "alles uit"-functie in de dSS-app stuurt géén
-# per-zone callScene (die zet alleen zone 0, en die tak stopte met return), maar
-# wél een zone.N.light-statuswijziging per kamer. Die status is de betrouwbaarste
-# bron voor de lichtstand; we zetten 'm door naar _zone_states (waar light.is_on
-# uit leest), niet alleen naar _user_states.
+# A global "all off" in the dSS app sends no per-zone callScene (only zone 0), but
+# does send a zone.N.light state change per room. That state is the most reliable
+# light source, so it is forwarded to _zone_states (read by light.is_on).
 _ZONE_LIGHT_STATE = re.compile(r"^zone\.(\d+)\.light$")
 
-# Bij (her)start heeft de dSS de ds485-bus nog niet herscand; getState kan dan een
-# pre-settle 'false' geven voor een Joker-ACTOR die fysiek AAN staat. We wachten deze
-# tijd voordat we een dubieuze 'false'-seed bevestigen (René, SW-KL, 22 aug 2026).
+# Right after a (re)start the dSS has not rescanned the ds485 bus; getState can
+# return a pre-settle 'false' for a Joker actuator that is physically ON. Wait this
+# long before confirming a doubtful 'false' seed.
 JOKER_STARTUP_SETTLE_SECONDS = 5
 
 
@@ -120,13 +116,12 @@ def _is_climate_control_active(control_mode) -> bool:
 
 
 def _vent_output_is_off(raw: int) -> bool:
-    """True als een ventilatie-UMR200-uitgang op/onder de rustdrempel staat.
+    """True if a ventilation UMR200 output is at or below the rest threshold.
 
-    Ventilatie-uitgangen rusten op ~5% (raw ~13). getState.isOn geeft voor élk
-    niveau >0 'true', dus de Joker-switch toont bij dat rustniveau ten onrechte
-    AAN. De echte relais-output (0..255) is de betrouwbare bron: op/onder
-    VENTILATION_ON_THRESHOLD_PCT = fysiek UIT (René, 21 okt 2026). Gedeeld door de
-    seed-poll en het event-pad zodat beide dezelfde beslissing nemen.
+    Ventilation outputs rest at ~5% (raw ~13) and getState.isOn is 'true' for any
+    level > 0, so the relay output (0..255) is the reliable source: at or below
+    VENTILATION_ON_THRESHOLD_PCT means physically OFF. Shared by the seed poll and
+    the event path so both decide the same way.
     """
     if raw < 0:
         return False
@@ -156,33 +151,26 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         self._event_task: asyncio.Task | None = None
         self._binary_poll_task: asyncio.Task | None = None
         self._reconnect_delay = RECONNECT_INITIAL
-        self._version_cache: str = ""   # eigen versie uit de manifest, zie _integration_version
+        self._version_cache: str = ""   # own version from the manifest, see _integration_version
 
-        # Vangnet-cadans voor de joker-actor live-confirm + climate-status-poll.
-        # Beide zijn alleen vangnet (events houden ze tussendoor live), dus draaien
-        # ze op een vast absoluut interval i.p.v. elke hoofdcyclus. De oude drempel
-        # (vangnet-interval − main_poll/2 = 45s) ging uit van een cyclus van ~30s;
-        # in de praktijk duurt een volledige update 70–200s en draait de coordinator
-        # cycli serieel, waardoor de tijd sinds de vorige run altijd > 45s was en het
-        # vangnet alsnog elke cyclus liep. Vaste intervallen lossen dat op, los van de
-        # werkelijke cyclusduur (René, 19 okt 2026).
+        # Safety-net cadence for the joker actuator confirm + climate status poll.
+        # Both are only a safety net (events keep them live), so they run on a fixed
+        # absolute interval independent of the actual cycle duration.
         self._joker_confirm_interval = JOKER_CONFIRM_INTERVAL
         self._climate_confirm_interval = CLIMATE_CONFIRM_INTERVAL
         self._last_joker_confirm: float = 0.0   # throttle joker-actor live-confirm
         self._last_climate_poll: float = 0.0    # throttle per-zone climate-status
-        # True zolang de eenmalige startup-seed (fetch_initial_states, met de
-        # confirm_startup joker+ventilatie-settle) nog niet is gedraaid. Zolang
-        # dit True is slaat de hoofdcyclus de joker/ventilatie-vangnetleesronde
-        # over, zodat die stand NIET dubbel wordt uitgelezen vlak na (her)start
-        # (de seed in __init__ deed dat al). Wordt in een finally weer vrijgegeven,
-        # dus een mislukte seed laat het vangnet gewoon hervatten (René, 19 okt 2026).
+        # True until the one-time startup seed (fetch_initial_states) has run. While
+        # set, the main cycle skips the joker/ventilation safety-net read so the state
+        # is not read twice right after a (re)start. Released in a finally, so a
+        # failed seed lets the safety net resume.
         self._startup_seed_pending: bool = True
 
         # State tracking: {(zone_id, group): {"scene": int, "value": int, "is_on": bool}}
         self._zone_states: dict[tuple[int, int], dict[str, Any]] = {}
-        # Area-besef voor zone is_on (#26): welke areas binnen een zone aan staan,
-        # en of de zone via een hele-zone-preset aan is gezet. Een DS area-uit-scene
-        # (1-4) zet maar één area uit -> de zone is pas echt uit als alle areas uit zijn.
+        # Area awareness for zone is_on (#26): which areas in a zone are on, and
+        # whether the zone was switched on by a whole-zone preset. An area-off scene
+        # (1-4) only turns one area off; the zone is off when all areas are off.
         self._zone_areas_on: dict[tuple[int, int], set[int]] = {}
         self._zone_broadcast_on: dict[tuple[int, int], bool] = {}
         # Zones whose light HA switched on with zone/setValue (brightness), i.e.
@@ -201,45 +189,37 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         # True only while THIS poll cycle's apartment getSensorValues succeeded.
         # Reset at the start of every _async_update_data; lets fetch_device_sensors
         # map the fresh apartment cache exactly once, and fall back to the per-zone
-        # vangnet loop if the apartment fetch structurally fails (René, 26 aug 2026).
+        # loop if the apartment fetch structurally fails.
         self._zone_sensors_fresh: bool = False
 
         # Device sensor values: {dsuid: {sensor_type: value}}
         self._device_sensor_values: dict[str, dict[int, float]] = {}
         self._last_power_poll: float = 0.0  # throttle SW-series power refresh to 30s
 
-        # Per-device on/off state tracking.
-        # _device_on_states    = de OUTPUT/relais-stand van een Joker-ACTOR (leest de switch).
-        # _device_input_states = de BINAIRE-INGANG-stand (leest de binary_sensor).
-        # Ze zijn GESCHEIDEN zodat een Joker-actor MET ingang (bv. SW-KL200 e-radiator) niet
-        # twee betekenissen in één slot propt — anders overschrijft de ingang-status na een
-        # herstart de relais-stand (switch toont 'aan' terwijl de actor uit is) en andersom
-        # overschrijft een scene-wissel de ingang-sensor. (René, SW-KL, 21 aug 2026.)
+        # Per-device on/off state tracking, kept SEPARATE so a Joker actuator with an
+        # input (e.g. SW-KL200) does not mix two meanings in one slot:
+        # _device_on_states    = output/relay state of a Joker actuator (switch).
+        # _device_input_states = binary input state (binary_sensor).
         self._device_on_states: dict[str, bool] = {}  # dsuid -> output on/off (switch)
         self._device_input_states: dict[str, bool] = {}  # dsuid -> binary input active (sensor)
-        # Joker-actoren waarvoor de runtime-divergentie (isOn=true maar getOutputValue=0)
-        # AL met WARNING gemeld is. Een blijvende divergentie herstelt elke poll opnieuw —
-        # correct, maar zonder deze rem zou elke 30s-cyclus een nieuwe WARNING geven en
-        # HA een terugkerende 'fout uit aangepaste integratie'-banner tonen (René, SW-KL,
-        # 23 aug 2026). We waarschuwen daarom één keer per episode; zolang de divergentie
-        # aanhoudt zakt het naar debug. Zodra de actor weer klopt (out>0 of geen isOn),
-        # verwijderen we de dsuid zodat een NIEUWE episode later weer één WARNING geeft.
+        # Joker actuators whose runtime divergence (isOn=true but getOutputValue=0) was
+        # already logged at WARNING. Warn once per episode, then debug; the dsuid is
+        # removed when the actuator agrees again, so a new episode warns once more.
         self._joker_divergence_warned: set[str] = set()
-        # Per-device runtime output status from apartment/getDevices: {dsuid: {"on", "is_present", "is_valid"}}
+        # Per-device runtime output status from apartment/getDevices: {dsuid: {"on",
+        # "is_present", "is_valid"}}
         self._device_runtime: dict[str, dict] = {}
         # SW-UMR200 ventilation outputs: {dsuid: {offset: {"raw": 0..255, "pct": 0..100}}}
         # Filled from getOutputValue per output offset — the direct relay read.
         self._ventilation_outputs: dict[str, dict[int, dict]] = {}
-        # Ventilatie-UMR200's waarvan de jokerstap deze vangnet-cyclus de offset-0
-        # relais-output al LAS (getOutputValue). fetch_ventilation_outputs slaat
-        # offset 0 dan over om de dubbele read te vermijden (René, 20 okt 2026).
-        # Wordt aan het begin van elk vangnet-blok geleegd.
+        # Ventilation UMR200s whose offset-0 output the joker step already read this
+        # safety-net cycle; fetch_ventilation_outputs skips offset 0 for them.
+        # Cleared at the start of each safety-net block.
         self._vent_offset0_fresh: set[str] = set()
-        # Zones waarvoor een event-gedreven ventilatie-refresh LOOPT (René, 21 okt
-        # 2026). Dedupeert een burst van callScene-events op dezelfde zone zodat we
-        # niet N overlappende reads op dezelfde UMR200-units afvuren.
+        # Zones with an event-driven ventilation refresh in flight; dedupes a burst of
+        # callScene events so the same UMR200 units are not read N times.
         self._vent_refresh_zones: set[int] = set()
-        # Idem voor appartement-brede (groep-64) ventilatie-refreshes (René, 21 okt 2026).
+        # Same for apartment-wide (group 64) ventilation refreshes.
         self._vent_refresh_groups: set[int] = set()
 
         # Metering data
@@ -253,48 +233,37 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         # Configurator-defined custom states (the "real" user defined states)
         # id -> {"name", "set_name", "reset_name", "state", "value"}
         self._custom_states: dict[str, dict] = {}
-        # Configurator timers / "klokken" (system-addon-timed-events)
+        # Configurator timers (system-addon-timed-events)
         # id -> {"name", "last_executed", "enabled", "time_base", "offset", ...}
         self._timed_events: dict[str, dict] = {}
 
-        # dsuids whose raw getStructure entry we already dumped once (beta38
-        # UMR200 group-diagnostic). Must be initialised BEFORE _parse_structure
-        # runs — the diagnostic gate in _parse_structure reads it (beta39 fix:
-        # beta38 crashed on setup with AttributeError because this set was only
-        # created further down, after the parse call).
+        # dsuids whose raw getStructure entry was already logged once (UMR200 group
+        # diagnostic). Must exist BEFORE _parse_structure runs, which reads it.
         self._umr200_raw_logged: set[str] = set()
 
-        # dsuid/offset pairs whose STARTUP seed trio we already dumped once
-        # (beta40 SEED-DIAG). René (28 aug 2026): a Woningventilatie UMR200 output
-        # shows a wrong INITIAL value right after a restart, then self-corrects.
-        # These outputs are group 8 (Joker) + 64, so they seed from TWO sources at
-        # boot — getState.isOn (the Joker control switch) and getOutputValue (the
-        # ventilation-status sensor). To see which source is wrong at boot without
-        # asking René to enable full debug, log both side by side once per session.
+        # dsuid/offset pairs whose startup seed values were already logged once
+        # (SEED-DIAG). Home-ventilation outputs (group 8 + 64) seed from two sources,
+        # getState.isOn and getOutputValue; both are logged side by side once.
         self._umr200_seed_logged: set[str] = set()
 
         # dsuid/offset pairs confirmed to NOT exist on this UMR200 (getOutputValue
         # keeps returning a dS485 bus error -- "invalid parameter", i.e. that relay
         # channel is not wired on this module). Single-output UMR200 actors only
         # populate offset 0; VENTILATION_OUTPUT_OFFSETS unconditionally probes
-        # offset 1 too, so every vangnet cycle (~1x/min) sent a doomed command onto
-        # the live dS485 bus for every such device. After UMR200_OFFSET_FAIL_LIMIT
-        # consecutive failures for the same dsuid/offset we stop asking -- a single
-        # transient dSS hiccup does not blacklist a real offset (René, 28 aug 2026).
+        # offset 1 too. After UMR200_OFFSET_FAIL_LIMIT consecutive failures for the
+        # same dsuid/offset we stop asking; a single transient hiccup does not
+        # blacklist a real offset.
         self._umr200_offset_fail_counts: dict[str, int] = {}
         self._umr200_bad_offsets: set[str] = set()
-        # René (19 okt 2026): bewaar de blacklist over herstarts. Een "invalid
-        # parameter"-fout is structureel (dat kanaal bestaat fysiek niet), dus na
-        # de eerste keer hoeft de seed-poll die call bij elke herstart niet meer te
-        # herhalen. Key per dss_id zodat meerdere dSS'en elkaar niet overschrijven.
+        # Persist the blacklist across restarts ("invalid parameter" is structural).
+        # Keyed per dss_id so several dSSes do not overwrite each other.
         self._umr200_bad_offsets_store: Store = Store(
             hass, UMR200_BAD_OFFSETS_STORE_VERSION,
             f"{DOMAIN}_umr200_bad_offsets_{dss_id or 'default'}",
         )
         self._bad_offsets_loaded = False
-        # René (20 okt 2026): teller voor mislukte getOutputValue-reads over de
-        # ds485-bus binnen één poll-cyclus (HTTP 500 / socket). Gereset aan het
-        # begin van elke _async_update_data; de cyclus-duurregel noemt het aantal.
+        # Failed getOutputValue bus reads in the current poll cycle (HTTP 500 /
+        # socket); reset per cycle and reported in the cycle duration log line.
         self._bus_errors_this_cycle = 0
 
         # Parse structure into zones and devices
@@ -316,18 +285,13 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         # Climate data (PRO)
         self._climate_status: dict[int, dict] = {}  # zone_id -> status
-        # Zones die ooit temp-control bleken → blijven gepolld, ook als de dSS
-        # in koelmodus ControlMode=0 teruggeeft (anders verdwijnt de regelwaarde/
-        # setpoint zodra het systeem naar koelen schakelt).
+        # Zones once seen with temperature control stay polled, even when the dSS
+        # returns ControlMode=0 in cooling mode (else control value/setpoint vanish).
         self._temp_control_zones: set[int] = set()
         self._climate_config: dict[int, dict] = {}  # zone_id -> config
-        # Zones met een succesvolle config-call ZONDER actieve klimaatregeling.
-        # Voorkomt dat fetch_climate_data() zulke zones elke vangnet-cyclus
-        # opnieuw bevraagt (getTemperatureControlConfig2) — het antwoord
-        # ('mode': 'off') verandert niet tijdens de levensduur van de
-        # coordinator. Een mislukte call belandt hier NIET in, zodat een
-        # tijdelijke dSS-hapering volgende cyclus gewoon opnieuw wordt
-        # geprobeerd (René, 26 aug 2026).
+        # Zones with a successful config call WITHOUT active climate control, so
+        # fetch_climate_data() does not re-query them every cycle. A failed call is
+        # not added, so a transient dSS hiccup is retried next cycle.
         self._climate_config_checked: set[int] = set()
 
         # Apartment-wide state (PRO)
@@ -351,31 +315,25 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         self._license_last_check: float = 0.0
 
         # Opt-in whitelist of UMR200 output dsuids that drive ventilation but do
-        # NOT surface GROUP_VENTILATION (10) in their device groups array — e.g.
-        # René's Woningventilatie outputs, configured blue/Woningventilatie in
-        # the dSS yet reporting only group 8 in config_group. Set from the
+        # NOT surface GROUP_VENTILATION (10) in their device groups array (e.g.
+        # outputs configured as home ventilation that report only group 8). Set from the
         # options flow (CONF_EXTRA_VENTILATION_DSUIDS). Empty by default → the
         # strict GROUP_VENTILATION gate stays in force.
         self.extra_ventilation_dsuids: set[str] = set()
 
-        # Opt-in (CONF_DIVERGENT_HALF_RATE): lees de BLIJVEND-divergente Joker-actoren
-        # (dsuid in _joker_divergence_warned) nog maar eens per twee runtime-vangnet-
-        # cycli. Uit by default: elke cyclus lezen (ongewijzigd gedrag). Zie const.
+        # Opt-in (CONF_DIVERGENT_HALF_RATE): read persistently divergent Joker
+        # actuators (dsuid in _joker_divergence_warned) every second runtime cycle.
         self.divergent_half_rate: bool = False
-        # Teller van de runtime-vangnetronden (confirm_startup=False) van de joker-
-        # actor-confirm. Alleen gebruikt om bij divergent_half_rate de oneven ronden
-        # over te slaan voor de reeds-divergente set.
+        # Counter of runtime joker confirm rounds (confirm_startup=False); used by
+        # divergent_half_rate to skip the odd rounds for the divergent set.
         self._joker_confirm_run: int = 0
-        # Of de LOPENDE vangnet-ronde een half-rate overslag-ronde is. De jokerstap
-        # (fetch_joker_actuator_states) zet deze vlag; de ventilatiestap
-        # (fetch_ventilation_outputs, draait direct erna in dezelfde ronde) leest
-        # hem om een rust-UMR200 (isOn=false, output op rustniveau) óók over te
-        # slaan (René, 22 okt 2026). Uit by default (geen half-rate).
+        # Whether the current safety-net round is a half-rate skip round. Set by
+        # fetch_joker_actuator_states; fetch_ventilation_outputs (same round) reads
+        # it to also skip a resting UMR200 (isOn=false, output at rest level).
         self._skip_divergent_cycle: bool = False
-        # Per-actor teller van opeenvolgende skip_runtime_read-overslagen (voorstel 3).
-        # Bij MAX_JOKER_SKIP_CYCLES forceren we een getOutputValue-vangnet-read, zodat
-        # een fysiek-uitgeschakelde actor die isOn=true blijft melden niet onbeperkt op
-        # AAN blijft staan. Een callScene-event op de zone reset de teller (René, 20 okt).
+        # Per-actuator count of consecutive skip_runtime_read skips. At
+        # MAX_JOKER_SKIP_CYCLES a real getOutputValue read is forced; a callScene
+        # event on the zone resets it.
         self._joker_skip_count: dict[str, int] = {}
 
     def button_devices(self) -> dict[str, dict]:
@@ -418,7 +376,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             # (shade, light, audio, ...) requires a real device, so it must come
             # from the device loop above — otherwise the dSS zone-group list adds
             # e.g. GROUP_SHADE to rooms that have no blinds at all, creating phantom
-            # cover entities (reported by René, rooms zonder raambekleding).
+            # cover entities.
             for zg in zone.get("groups", []):
                 gid = zg.get("group", zg.get("id", 0))
                 if gid in ZONE_LEVEL_GROUPS:
@@ -465,16 +423,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     })
                 self.devices[dsuid] = dev_info
 
-                # beta38 UMR200 group-diagnostic (René, 28 aug 2026): dump the
-                # RAW getStructure entry for every UMR200 once, at INFO, so a
-                # "Woningventilatie" output that does NOT report GROUP_VENTILATION
-                # (10) reveals what the dSS actually returns — the untransformed
-                # groups array (dicts may carry more than id), functionID,
-                # outputMode and any system-function / apartment-level field.
-                # This is the exact data needed to decide between a second group
-                # constant (GROUP_HOME_VENTILATION / Recirculation 12) and reading
-                # the output-channel group elsewhere in the response. One line per
-                # dsuid per session → no log flood.
+                # UMR200 group diagnostic: log the RAW getStructure entry of every
+                # UMR200 once per session at INFO, to see what the dSS returns for a
+                # ventilation output that does not report GROUP_VENTILATION (10).
                 if (UMR200_HW_MARKER in dev_info["hw_info"]
                         and dsuid not in self._umr200_raw_logged):
                     self._umr200_raw_logged.add(dsuid)
@@ -492,18 +443,14 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 if GROUP_JOKER in dev_info["groups"]:
                     om = int(dev_info.get("output_mode", 0) or 0)
                     bi = dev_info.get("binary_inputs", [])
-                    # Binaire ingang → INPUT-slot (leest de binary_sensor), NIET de switch.
+                    # Binary input -> INPUT slot (read by the binary_sensor), not the switch.
                     # dSS state values: 1=active, 2=inactive (NOT 0/1!)
                     if bi and "state" in bi[0]:
                         self._device_input_states[dsuid] = (bi[0]["state"] == 1)
-                    # Aan/uit van de ACTOR (switch) → OUTPUT-slot. Bij een actor (om>0) NIET
-                    # uit de structuur/bulk-cache (dev["on"]/isOn) seeden — die is stale vlak
-                    # na (her)start (dSS heeft de ds485-bus nog niet herscand) -> foute
-                    # begin-'aan' (René). Laat _device_on_states hier bewust ONGEZET; ook als
-                    # dit device een ingang heeft: fetch_joker_actuator_states() leest de
-                    # echte relais-stand LIVE via get_device_state() (/json/device/getState
-                    # -> isOn) in het aparte OUTPUT-slot. Alleen een pure ingang/wandknop
-                    # zonder output valt terug op isOn.
+                    # Actuator on/off (switch) -> OUTPUT slot. For an actuator (om>0) do
+                    # NOT seed from the structure cache (stale right after a restart);
+                    # fetch_joker_actuator_states() reads the relay state live via
+                    # getState. Only a pure input/button without output falls back to isOn.
                     if om > 0:
                         pass
                     elif not bi:
@@ -519,11 +466,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         Uses getReachableScenes which returns both scene numbers AND names in one call.
         Falls back to sceneGetName per scene if getReachableScenes fails.
         """
-        # Scènenamen bepalen WELKE scene-entiteiten bestaan (scene.py leest
-        # scene_names/reachable_scenes), dus dit moet vóór het forwarden van de
-        # platforms klaar zijn. De per-(zone,groep) lus was serieel en bij veel
-        # zones de grootste blokkade bij setup. Parallel met een kleine limiet
-        # zodat de dSS-bus niet overbelast raakt (René, 19 okt 2026).
+        # Scene names decide WHICH scene entities exist, so this must finish before
+        # the platforms are forwarded. Run in parallel with a small limit so the
+        # dSS bus is not overloaded.
         targets = [
             (zone_id, group)
             for zone_id, zone_info in self.zones.items()
@@ -574,10 +519,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         Only fetch for groups that have actual devices (reduces bus load).
         Also polls binary input states for contact/sensor devices.
         """
-        # getLastCalledScene per (zone,groep) — was serieel en bij veel zones een
-        # van de grootste vertragers bij setup. Parallel met dezelfde kleine limiet
-        # (René, #3, 19 okt 2026). Alleen groepen met echte devices, om buslast laag
-        # te houden.
+        # getLastCalledScene per (zone, group), in parallel with the same small
+        # limit. Only groups with real devices, to keep bus load low.
         targets = [
             (zone_id, group)
             for zone_id, zone_info in self.zones.items()
@@ -609,29 +552,24 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         await self.poll_binary_input_states()
 
         try:
-            # Seed de echte output-stand van elke Joker-ACTOR LIVE (na de bulk-poll, zodat de
-            # live-waarde de stale cache-waarde overschrijft bij (her)start). René 18 aug 2026.
-            # confirm_startup=True: een 'false'-seed bij boot wordt na een settle-delay nog één
-            # keer bevestigd (getState + getOutputValue), tegen de pre-settle boot-'false' die
-            # René's SW-KL fout op UIT zette (22 aug 2026).
+            # Seed the real output state of every Joker actuator live (after the bulk
+            # poll, so the live value replaces the stale cache value after a restart).
+            # confirm_startup=True: a 'false' seed at boot is confirmed once more after
+            # a settle delay (getState + getOutputValue).
             await self.fetch_joker_actuator_states(confirm_startup=True)
 
             # Seed SW-UMR200 ventilation output levels so the entities have a value
             # immediately (getOutputValue per output offset — the direct relay read).
             await self.fetch_ventilation_outputs()
 
-            # Deze seed IS de startup-uitlezing van joker + ventilatie. Zet de
-            # vangnet-teller hierop, zodat de hoofdcyclus die stand niet nóg eens
-            # leest (René #2, 19 okt 2026) en het 600s-vangnet vanaf hier telt.
+            # This seed IS the startup read of joker + ventilation: stamp the
+            # safety-net timer so the main cycle does not read it again.
             self._last_joker_confirm = _time.time()
-            # Maak die eerste volledige uitlezing zichtbaar in het log: René (19 okt
-            # 2026) zag de eerste "volledige cyclus" pas ~15 min na herstart, omdat
-            # de 600s-vangnetteller hier start en de seed-tijd daar bovenop komt. Dit
-            # is gewenst gedrag (de seed DEED de volledige joker/ventilatie-uitlezing),
-            # maar zonder deze regel leek er 10-15 min niets te gebeuren.
+            # Make the first full read visible; otherwise nothing seems to happen
+            # until the first safety-net cycle.
             _LOGGER.info(
-                "Startup-seed klaar: joker + ventilatie volledig uitgelezen; "
-                "vangnet-cyclus telt vanaf nu (volgende over %d s)",
+                "Startup seed done: joker + ventilation fully read; "
+                "safety-net cycle counts from now (next in %d s)",
                 self._joker_confirm_interval,
             )
 
@@ -643,36 +581,26 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             # Poll presence (Present/Absent/...) at startup — events don't fire on (re)start.
             await self.fetch_apartment_state()
         finally:
-            # Startup-seed is (met of zonder fout) geweest: geef de hoofdcyclus
-            # het joker/ventilatie-vangnet weer vrij. Bij een fout vóór de stamp
-            # hierboven staat _last_joker_confirm nog op 0, dus leest de eerstvolgende
-            # hoofdcyclus de jokers alsnog — self-healing.
+            # Seed done (with or without error): release the safety net. On an error
+            # before the stamp above, _last_joker_confirm is still 0, so the next main
+            # cycle reads the jokers anyway.
             self._startup_seed_pending = False
 
     async def async_startup_fetches(self) -> None:
-        """Best-effort startup-uitlezingen die GEEN entiteiten aanmaken.
+        """Best-effort startup reads that create NO entities.
 
-        Draait als achtergrondtaak NÁ async_forward_entry_setups, zodat de setup
-        van de config entry klaar is binnen 1-2 min en HA niet langer
-        "Waiting for integrations to complete setup" toont (René, 19 okt 2026).
-
-        Hier staan uitsluitend uitlezingen die alleen WAARDEN seeden — de
-        entiteiten bestaan dan al (aangemaakt door de platforms op basis van de
-        structuur + de scène-/user-/timer-definities die synchroon in
-        async_setup_entry zijn opgehaald). De entiteiten tonen hun waarde dus
-        enkele seconden later; dat is acceptabel en vervangt geen entiteit.
-
-        De zware, per-zone/-device lussen (fetch_initial_states met de
-        getLastCalledScene-seed en de confirm_startup joker/ventilatie-settle)
-        zitten hier, want juist die duurden minuten op de kritieke pad.
+        Runs as a background task after async_forward_entry_setups, so config
+        entry setup finishes quickly. Only VALUES are seeded here; the entities
+        already exist and show their value a few seconds later. The heavy
+        per-zone/per-device loops (fetch_initial_states) live here.
         """
-        # Scene-/zone-stand seeden (getLastCalledScene) + joker/ventilatie-settle.
+        # Seed scene/zone state (getLastCalledScene) + joker/ventilation settle.
         try:
             await self.fetch_initial_states()
         except Exception as err:
             _LOGGER.warning("Initial state fetch failed (non-fatal): %s", err)
 
-        # Device sensor values (Ulux etc.) — polled + event-updated hierna.
+        # Device sensor values (Ulux etc.), polled and event-updated afterwards.
         try:
             await self.fetch_device_sensors()
         except Exception as err:
@@ -684,15 +612,15 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.warning("Device power sensor fetch failed (non-fatal): %s", err)
 
-        # Per-circuit (dSM) power + cumulative energy (waarden; circuits zelf zijn
-        # al geseed door de eerste hoofdcyclus, vóór het forwarden).
+        # Per-circuit (dSM) power + cumulative energy values (the circuits themselves
+        # were seeded by the first main cycle, before forwarding).
         try:
             await self.fetch_circuit_data()
         except Exception as err:
             _LOGGER.warning("Circuit data fetch failed (non-fatal): %s", err)
 
-        # Pro: climate + apartment sensor data (ook door de eerste hoofdcyclus
-        # gedaan; hier nogmaals best-effort voor een snelle eerste waarde).
+        # Pro: climate + apartment sensor data (the first main cycle did this too;
+        # repeated best-effort for a quick first value).
         if self.pro_enabled:
             try:
                 await self.fetch_climate_data()
@@ -718,73 +646,50 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     "No climate zones detected — check dSS temperature control config"
                 )
 
-        # Deze seeds draaien NÁ async_forward_entry_setups, dus de entiteiten
-        # bestaan al. Zonder een expliciete notify zouden ze hun geseede waarde
-        # pas bij de volgende hoofdcyclus (tot 10 min) tonen. Eén keer de
-        # listeners porren zodat de verse startwaarden meteen zichtbaar zijn.
+        # These seeds run after the platforms were forwarded, so the entities exist;
+        # notify listeners once so the fresh values show without waiting a cycle.
         self.async_update_listeners()
 
-        # Pas NU de event-listener starten — ná de startup-seed. Zo kan een
-        # getLastCalledScene/getState-seed geen vers callScene/stateChange-event
-        # overschrijven (de seed liep vóór deze refactor ook altijd vóór de
-        # events). De long-poll + binary/power-polls blijven, net als voorheen,
-        # hass-gebonden achtergrondtaken binnen start_event_listener().
+        # Start the event listener only now, after the startup seed, so a seed can
+        # never overwrite a fresh callScene/stateChange event.
         await self.start_event_listener()
 
     async def fetch_joker_actuator_states(self, confirm_startup: bool = False) -> None:
-        """Eenmalige LIVE uitlezing van de echte output-stand van elke Joker-ACTOR.
+        """Live read of the real output state of every Joker actuator.
 
-        getStructure()/getDevices() geven een gecachte "on"/"isOn" die stale kan zijn
-        vlak na (her)start (dSS heeft de ds485-bus nog niet herscand). getState
-        (/json/device/getState) vraagt het device direct op en is betrouwbaar voor de
-        output-stand -> gebruik het hier één keer i.p.v. de bulk-cache voor de allereerste
-        waarde (René, 18 aug 2026). getState.isOn = de RELAIS-output; een eventuele binaire
-        ingang van hetzelfde device staat los (apart INPUT-slot), dus ook actoren MÉT ingang
-        (bv. SW-KL200 e-radiator) worden hier geseed — dat is precies wat na herstart fout
-        stond (René, 21 aug 2026).
+        getStructure()/getDevices() return a cached "on"/"isOn" that can be stale right
+        after a (re)start (the dSS has not rescanned the ds485 bus). getState asks the
+        device directly and is reliable for the relay output. A binary input of the same
+        device is tracked separately (INPUT slot), so actuators with an input are seeded
+        here too.
 
-        SETTLE-BEVESTIGING (René, 22 aug 2026). René bewees met getState in de browser dat
-        een fysiek AAN-staande SW-KL wel degelijk 'isOn:true' geeft — getState is dus de
-        JUISTE bron. Maar de allereerste seed vlak ná (her)start las voor exact dezelfde
-        unit 'isOn:false' (log 16:31:19, de old_on-is-None-tak), terwijl dezelfde getState
-        even later 'true' gaf. Oorzaak: bij boot heeft de dSS de ds485-bus nog niet
-        herscand, dus geeft getState een pre-settle 'false'. Fix: bij ``confirm_startup``
-        een 'false'-seed NIET meteen vastzetten, maar na een korte settle-delay één keer
-        her-lezen én kruis-checken tegen getOutputValue (de directe relais-uitlezing,
-        onafhankelijk van isOn). Een echte 'true' blijft direct staan; alleen de dubieuze
-        'false' wordt bevestigd. De 30s-hoofdpoll blijft het uiteindelijke vangnet.
+        Startup settle: right after boot getState can return a pre-settle 'false'. With
+        ``confirm_startup`` a 'false' seed is not stored immediately but re-read once
+        after a short settle delay and cross-checked against getOutputValue (the direct
+        relay read). A 'true' is stored immediately. The main poll remains the final
+        safety net.
         """
         seen: set[str] = set()
-        # Ventilatie-UMR200-uitgangen rusten op ~5% (raw ~13). getState.isOn geeft
-        # voor élk niveau >0 'true', dus de Joker-switch zou bij dat rustniveau AAN
-        # tonen terwijl de ventilatiestatus-sensor (10%-drempel) correct 'Niet actief'
-        # toont — precies de "verkeerde beginwaarde na herstart" die René meldde
-        # (SEED-DIAG beta40, 28 aug 2026: raw=13 pct=5% running=False; joker on_state=true).
-        # Voor deze uitgangen geldt: output op/onder de ventilatiedrempel = fysiek UIT,
-        # zodat switch én sensor met het relais overeenkomen. Commando's blijven gelijk.
+        # Ventilation UMR200 outputs rest at ~5% (raw ~13) while getState.isOn is
+        # 'true' for any level > 0. For these outputs a level at or below the ventilation
+        # threshold means physically OFF, so switch and status sensor agree.
         vent_dsuids = {d.get("dsuid") for d in self.get_umr200_devices() if d.get("dsuid")}
 
-        # (zone_id, dsuid, dev) waarvan de eerste seed 'false' was en die na settle
-        # opnieuw gecheckt moeten worden — alleen relevant bij (her)start.
+        # (zone_id, dsuid, dev) whose first seed was 'false' and must be re-checked
+        # after the settle delay (startup only).
         pending_confirm: list[tuple[int, str, dict]] = []
-        # René (19 okt 2026, punt 6): verzamel de nieuw-divergente actoren van DEZE
-        # cyclus en log er één samenvattende WARNING over i.p.v. een losse WARNING per
-        # actor. Omdat _joker_divergence_warned bij elke start leeg is, gaf dat anders
-        # bij iedere herstart opnieuw een regen van WARNING-regels (log onleesbaar).
+        # Newly divergent actuators of this cycle, reported in one summary line.
         newly_divergent: list[str] = []
-        # Opt-in half-rate (CONF_DIVERGENT_HALF_RATE, René 20 okt 2026). Tel de runtime-
-        # vangnetronden en bepaal of DEZE ronde een overslag-ronde is voor de reeds-
-        # divergente set. De seed-/startup-ronde (confirm_startup) telt niet mee en slaat
-        # nooit over. Uit by default: skip_divergent_cycle blijft False, alles ongewijzigd.
+        # Opt-in half-rate (CONF_DIVERGENT_HALF_RATE): count runtime rounds and decide
+        # whether this round skips the divergent set. The startup round never skips.
         skip_divergent_cycle = False
         if not confirm_startup:
             self._joker_confirm_run += 1
             skip_divergent_cycle = (
                 self.divergent_half_rate and self._joker_confirm_run % 2 == 1
             )
-        # Deel de overslag-beslissing met de ventilatiestap (draait direct hierna in
-        # dezelfde vangnet-ronde). Op de seed-/startup-ronde (confirm_startup) blijft
-        # hij False, zodat de ventilatiestap bij de allereerste poll gewoon leest.
+        # Share the skip decision with the ventilation step (runs right after, same
+        # round). Always False on the startup round.
         self._skip_divergent_cycle = skip_divergent_cycle
         for zone_id in list(self.zones):
             for dev in self.get_joker_actuators_in_zone(zone_id):
@@ -795,54 +700,29 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 try:
                     is_on = await self.api.get_device_state(dsuid)
                     old_on = self._device_on_states.get(dsuid)
-                    # Eerste seed + 'false' = dubieus vlak na boot (pre-settle). Niet meteen
-                    # vastzetten; even laten settelen en dan bevestigen (zie hieronder).
+                    # First seed + 'false' is doubtful right after boot (pre-settle): confirm it
+                    # after the settle delay (below).
                     if confirm_startup and old_on is None and not is_on:
                         pending_confirm.append((zone_id, dsuid, dev))
                         continue
 
-                    # RUNTIME relais-bevestiging (René, 23 aug 2026, beta18). René bewees dat
-                    # getState.isOn tijdens BEDRIJF spontaan naar 'true' springt terwijl de
-                    # SW-KL fysiek UIT is — ook de rauwe getState in de browser gaf isOn:true.
-                    # isOn is dus geen betrouwbare runtime-bron voor deze unit. De directe
-                    # relais-output (getOutputValue, 0..255) IS de fysieke stand; die vertrouwen
-                    # we al in de settle-tak (out_val>0 redt een valse boot-'false'). Symmetrisch:
-                    # claimt isOn 'true' maar geeft getOutputValue exact 0, dan staat het relais
-                    # fysiek UIT en corrigeren we naar False. Alleen een expliciete 0 corrigeert;
-                    # een mislezing (-1) of een echte >0 laat isOn ongemoeid. De seed/startup-tak
-                    # (old_on is None) blijft onveranderd.
+                    # Runtime relay check: getState.isOn can jump to 'true' while the
+                    # actuator is physically OFF. getOutputValue (0..255) is the
+                    # physical state: if isOn claims 'true' but the output is exactly 0,
+                    # correct to False. A misread (-1) or a real > 0 leaves isOn as is.
+                    # The startup branch (old_on is None) is unchanged.
                     resolved = is_on
-                    # BEWUST GEEN her-bewapening op een kale isOn=false (René, 28 aug 2026,
-                    # beta34). Een divergente Joker-actor die fysiek UIT blijft laat isOn
-                    # herhaald false->true->false flip-floppen; her-bewapenen op elke 'false'
-                    # gaf dan bij elke volgende 'true' opnieuw een WARNING -> log-flood +
-                    # terugkerende HA-errorbanner (precies wat de edge-trigger wilde vermijden).
-                    # We her-bewapenen daarom UITSLUITEND na een bevestigd fysiek-AAN
-                    # (getOutputValue>0, zie onder): pas dan is de episode echt voorbij.
-                    # Voorstel 3 — verfijnd (René, 20 okt 2026). De runtime-read
-                    # (getOutputValue ~2,6 s/call) corrigeert een divergente actor
-                    # elke cyclus. Maar een actor die 'akkoord' is (output>0, dus NIET
-                    # in de divergentie-set) en waarvan isOn ongewijzigd true blijft,
-                    # hoeft niet opnieuw gelezen te worden: er valt niets te corrigeren
-                    # en resolved blijft is_on. Sla de read dan over. Een blijvend-
-                    # divergente actor (wél in _joker_divergence_warned) OF een actor
-                    # waarvan isOn net veranderde, lezen we gewoon door — zo klapt een
-                    # gecorrigeerde actor niet terug naar AAN. Dit raakt precies de
-                    # ~7 'akkoord'-reads/cyclus (~20 s) die René mat in beta6.
+                    # No re-arm on a bare isOn=false: a divergent actuator flip-flops
+                    # isOn and would warn again on every 'true'. Re-arm only after a
+                    # confirmed physical ON (below).
                     #
-                    # UMR200-ventilatie: weer ONDER de overslaregel, maar met een
-                    # lage cap (René, 22 okt 2026, punt 2). beta13 sloot vent-units
-                    # volledig van het overslaan uit, zodat ze elke korte ronde
-                    # ~14,5 s kostten (4 UMR200's x getOutputValue). Dat was nodig
-                    # zolang een ventilatiewijziging ZONDER event alleen via het
-                    # vangnet binnenkwam. Nu de group-10/64-events betrouwbaar
-                    # aankomen (René: 53 herlezingen/nacht) is dat niet meer nodig
-                    # in elke ronde. We laten vent-units dus weer overslaan, maar met
-                    # max 1 overslag (VENT_MAX_SKIP_CYCLES=1) i.p.v.
-                    # MAX_JOKER_SKIP_CYCLES=3: een wijziging zonder event is dan
-                    # hooguit twee vangnet-cycli oud (~20 min), terwijl de korte
-                    # rondes terugzakken naar ~1 s en de busbelasting van ~216 s/uur
-                    # naar ~150 s/uur. Het event-pad blijft de snelle weg (seconden).
+                    # Skip the runtime read for an agreeing actuator (not divergent,
+                    # isOn unchanged true): there is nothing to correct and resolved
+                    # stays is_on. A divergent actuator or one whose isOn just changed
+                    # is read, so a corrected actuator does not flip back to ON.
+                    # Ventilation UMR200s also skip, with a lower cap
+                    # (VENT_MAX_SKIP_CYCLES); the group-10/64 event remains the fast
+                    # path.
                     skip_runtime_read = (
                         not confirm_startup
                         and old_on is not None
@@ -850,30 +730,13 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                         and old_on == is_on
                         and dsuid not in self._joker_divergence_warned
                     )
-                    # Half-rate voor de BLIJVEND-divergente set (opt-in, René 20 okt 2026).
-                    # Een actor die al divergent is (in _joker_divergence_warned) staat op
-                    # old_on=False (gecorrigeerd naar UIT) terwijl isOn=true blijft liegen.
-                    # Die set wordt via events live gehouden; de getOutputValue-read is puur
-                    # vangnet. Op een overslag-ronde slaan we de read over en HOUDEN we de
-                    # gecorrigeerde UIT-stand (resolved=old_on=False) vast -- de actor klapt
-                    # dus niet terug naar AAN. Een via events gemiste omschakeling wordt dan
-                    # pas de volgende (niet-overslaande) ronde opgepikt (max ~2x interval).
-                    # UMR200-ventilatie op RUSTNIVEAU mag nu óók overslaan op een
-                    # half-rate-ronde (René, 22 okt 2026). Tot beta15 waren vent-units
-                    # hier hard uitgesloten: een divergente vent-unit op rust kreeg
-                    # daardoor ELKE korte ronde een getOutputValue-read ("DIVERGENTIE
-                    # houdt aan ... outputValue=0"), goed voor ~3,6 s/unit. Nu de
-                    # group-10/64-events betrouwbaar aankomen (René: 53 herlezingen/
-                    # nacht) komt een ventilatiewijziging normaal via het event-pad
-                    # binnen; het vangnet hoeft niet elke ronde te lezen. We slaan de
-                    # read daarom ook voor een divergente vent-unit over MITS er al een
-                    # bekende offset-0-waarde is om te tonen (anders is er niets om vast
-                    # te houden en lezen we gewoon door). De stand blijft UIT
-                    # (resolved=old_on) en de ventilatiestap HERGEBRUIKT de cache (zie
-                    # de _vent_offset0_fresh-markering in de overslag-tak hieronder) —
-                    # zo verschuift de read niet van de joker- naar de ventilatiestap.
-                    # Omdat half-rate alleen de oneven ronden overslaat, is zo'n unit
-                    # zonder event hooguit ~één extra vangnet-ronde (~één interval) oud.
+                    # Half-rate for the persistently divergent set (opt-in): such an
+                    # actuator is at old_on=False (corrected to OFF) while isOn=true
+                    # keeps lying. On a skip round the read is skipped and the corrected
+                    # OFF state is kept; a switch missed via events is picked up the
+                    # next round. A divergent ventilation unit at rest may also skip,
+                    # but only when a known offset-0 value exists; the ventilation step
+                    # then reuses the cache (_vent_offset0_fresh) instead of reading it.
                     skip_divergent_read = (
                         skip_divergent_cycle
                         and not confirm_startup
@@ -886,14 +749,11 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                             is not None
                         )
                     )
-                    # Vangnet-cap (René, 20 okt 2026). skip_runtime_read houdt resolved=is_on
-                    # (AAN) vast zonder getOutputValue te lezen. Omdat de dSS-API bij een
-                    # fysiek uitgeschakelde actor isOn=true kan blijven melden, zou zo'n actor
-                    # zonder isOn-wijziging onbeperkt op AAN blijven staan. Forceer daarom een
-                    # echte read na MAX_JOKER_SKIP_CYCLES opeenvolgende overslagen; de teller
-                    # wordt ook door een callScene-event (zie _process_event) teruggezet.
-                    # Per-unit skip-cap: vent-UMR200's slaan hooguit 1 ronde over
-                    # (~20 min max stale), overige joker-actoren 3 (René, 22 okt 2026).
+                    # Skip cap: skip_runtime_read keeps resolved=is_on without reading
+                    # the output. The dSS can keep reporting isOn=true for a physically
+                    # off actuator, so force a real read after max_skips consecutive
+                    # skips (a callScene event also resets the counter). Ventilation
+                    # UMR200s skip at most 1 round, other actuators 3.
                     max_skips = (
                         VENT_MAX_SKIP_CYCLES if dsuid in vent_dsuids
                         else MAX_JOKER_SKIP_CYCLES
@@ -901,40 +761,37 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     if skip_runtime_read:
                         skips = self._joker_skip_count.get(dsuid, 0)
                         if skips >= max_skips:
-                            # Cap bereikt: deze cyclus tóch lezen (val door naar de read-tak).
+                            # Cap reached: read this cycle (fall through to the read branch).
                             skip_runtime_read = False
                             self._joker_skip_count[dsuid] = 0
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s): skip-cap (%d) bereikt -> "
-                                "getOutputValue-vangnet-read geforceerd",
+                                "[DS-DEBUG] Joker actuator %s (%s): skip cap (%d) reached -> "
+                                "forced getOutputValue safety-net read",
                                 dsuid, dev.get("name", ""), max_skips,
                             )
                         else:
                             self._joker_skip_count[dsuid] = skips + 1
                     if skip_runtime_read:
                         _LOGGER.debug(
-                            "[DS-DEBUG] Joker-actor %s (%s): isOn ongewijzigd true en niet "
-                            "divergent -> runtime getOutputValue overgeslagen (voorstel 3, "
-                            "overslag %d/%d)",
+                            "[DS-DEBUG] Joker actuator %s (%s): isOn unchanged true and not "
+                            "divergent -> runtime getOutputValue skipped "
+                            "(skip %d/%d)",
                             dsuid, dev.get("name", ""),
                             self._joker_skip_count.get(dsuid, 0), max_skips,
                         )
                     elif skip_divergent_read:
                         resolved = old_on
-                        # Vent-unit overgeslagen: markeer offset-0 als 'vers' zodat
-                        # fetch_ventilation_outputs de laatst bekende waarde hergebruikt
-                        # i.p.v. hem alsnog te lezen (René, 22 okt 2026). Zonder deze
-                        # markering zou de read enkel van de joker- naar de ventilatie-
-                        # stap verschuiven en bleef de korte ronde ~3,6 s/unit duren.
+                        # Skipped vent unit: mark offset 0 as fresh so fetch_ventilation_outputs
+                        # reuses the last known value instead of reading it.
                         if dsuid in vent_dsuids:
                             self._vent_offset0_fresh.add(dsuid)
                         _LOGGER.debug(
-                            "[DS-DEBUG] Joker-actor %s (%s): blijvend divergent, half-rate "
-                            "overslag-ronde -> getOutputValue overgeslagen, stand blijft %s",
+                            "[DS-DEBUG] Joker actuator %s (%s): persistently divergent, half-rate "
+                            "skip round -> getOutputValue skipped, state stays %s",
                             dsuid, dev.get("name", ""), old_on,
                         )
                     elif not confirm_startup and old_on is not None and is_on:
-                        # Een echte getOutputValue-read: de overslagreeks is onderbroken.
+                        # A real getOutputValue read ends the skip streak.
                         self._joker_skip_count[dsuid] = 0
                         run_out_val = -1
                         try:
@@ -942,12 +799,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                         except Exception as err:
                             self._bus_errors_this_cycle += 1
                             _LOGGER.debug(
-                                "Joker-actor runtime getOutputValue faalde %s: %s", dsuid, err
+                                "Joker actuator runtime getOutputValue failed %s: %s", dsuid, err
                             )
-                        # Dubbele ventilatie-read wegnemen (René, 20 okt 2026): is dit
-                        # een UMR200-ventilatie-uitgang en lazen we de offset-0 relais-
-                        # output zojuist succesvol, hergebruik die dan in de ventilatie-
-                        # stap i.p.v. offset 0 nog eens te lezen (~14,5 s/cyclus).
+                        # Ventilation output: reuse this offset-0 read in the ventilation step
+                        # instead of reading offset 0 again.
                         if dsuid in vent_dsuids and run_out_val >= 0:
                             pct = round(max(0, min(255, run_out_val)) / 255 * 100)
                             self._ventilation_outputs.setdefault(dsuid, {})[0] = {
@@ -958,89 +813,66 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                         vent_rest = dsuid in vent_dsuids and _vent_output_is_off(run_out_val)
                         if run_out_val == 0 or vent_rest:
                             resolved = False
-                            # Edge-triggered: één WARNING per divergentie-episode. Een
-                            # blijvende isOn-leugen corrigeren we elke poll (goed), maar
-                            # her-loggen op WARNING zou HA's error-banner laten terugkeren.
-                            # Zolang de episode duurt → debug; nieuwe episode → weer WARNING.
+                            # Edge-triggered: one report per divergence episode, debug
+                            # while it lasts.
                             if dsuid not in self._joker_divergence_warned:
                                 self._joker_divergence_warned.add(dsuid)
-                                # Per-actor detail op DEBUG; de samenvattende WARNING
-                                # na de lus noemt het aantal + namen (René punt 6).
+                                # Per-actuator detail at DEBUG; the summary after the
+                                # loop lists the names.
                                 newly_divergent.append(dev.get("name", "") or dsuid[:12])
                                 if vent_rest:
                                     _LOGGER.debug(
-                                        "[DS-DEBUG] Ventilatie-actor %s (%s) DIVERGENTIE: getState.isOn=true "
-                                        "maar getOutputValue=%s op/onder %d%%-rustdrempel (fysiek UIT) "
-                                        "-> gecorrigeerd naar UIT (gelijk aan ventilatiestatus-sensor)",
+                                        "[DS-DEBUG] Ventilation actuator %s (%s) DIVERGENCE: getState.isOn=true "
+                                        "but getOutputValue=%s at/below %d%% rest threshold (physically OFF) "
+                                        "-> corrected to OFF (matches ventilation status sensor)",
                                         dsuid, dev.get("name", ""), run_out_val,
                                         VENTILATION_ON_THRESHOLD_PCT,
                                     )
                                 else:
                                     _LOGGER.debug(
-                                        "[DS-DEBUG] Joker-actor %s (%s) DIVERGENTIE: getState.isOn=true "
-                                        "maar getOutputValue=0 (relais fysiek UIT) -> gecorrigeerd naar UIT",
+                                        "[DS-DEBUG] Joker actuator %s (%s) DIVERGENCE: getState.isOn=true "
+                                        "but getOutputValue=0 (relay physically OFF) -> corrected to OFF",
                                         dsuid, dev.get("name", ""),
                                     )
                             else:
                                 _LOGGER.debug(
-                                    "[DS-DEBUG] Joker-actor %s (%s) DIVERGENTIE houdt aan "
-                                    "(isOn=true, outputValue=0) -> blijft gecorrigeerd naar UIT",
+                                    "[DS-DEBUG] Joker actuator %s (%s) DIVERGENCE persists "
+                                    "(isOn=true, outputValue=0) -> stays corrected to OFF",
                                     dsuid, dev.get("name", ""),
                                 )
                         elif run_out_val < 0:
-                            # Mislezing (getOutputValue faalde, -1). GEEN conclusie: niet
-                            # corrigeren én de divergentie-episode NIET als voorbij
-                            # beschouwen. Houd de laatst vastgestelde stand (resolved=old_on)
-                            # en laat een eventuele divergentie-vlag staan. Zo zet een
-                            # transiente busfout een blijvend-divergente actor niet ten
-                            # onrechte op AAN en wist hij de vlag niet. Spiegelt Henks
-                            # intentie ("alleen een expliciete 0 corrigeert; een mislezing
-                            # laat isOn ongemoeid"); de bus-fout is al geteld (René, 20 okt).
+                            # Misread (-1): no conclusion. Keep the last known state and leave the
+                            # divergence flag, so a transient bus error does not switch a divergent
+                            # actuator ON or clear its flag.
                             resolved = old_on
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s) runtime getOutputValue mislezen "
-                                "(-1) -> stand gehouden op %s, divergentie-status ongemoeid",
+                                "[DS-DEBUG] Joker actuator %s (%s) runtime getOutputValue misread "
+                                "(-1) -> state kept at %s, divergence status unchanged",
                                 dsuid, dev.get("name", ""), old_on,
                             )
                         else:
-                            # Actor klopt weer (out>0): episode voorbij, WARNING her-bewapenen.
+                            # Actuator agrees again (out > 0): episode over, re-arm the warning.
                             self._joker_divergence_warned.discard(dsuid)
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s runtime: getState=%s outputValue=%s (akkoord)",
+                                "[DS-DEBUG] Joker actuator %s runtime: getState=%s outputValue=%s (agree)",
                                 dsuid, is_on, run_out_val,
                             )
                     elif not confirm_startup and old_on is True and not is_on:
-                        # AAN->UIT runtime-transitie met output-kruischeck (René, 22 okt
-                        # 2026). Na een dSS-herstart met HA aan (dSS weg 18:09, terug 18:10)
-                        # geeft getState een tijd lang isOn=false voor actoren die fysiek
-                        # AAN staan (hydrofoorpomp, R1-R4, zonnescherm). Dit pad draait met
-                        # confirm_startup=False en vult pending_confirm NIET, dus de
-                        # settle-kruischeck (confirm_startup-tak) raakt het niet: zonder
-                        # eigen output-check zou de actor ten onrechte op UIT komen en daar
-                        # blijven staan. Symmetrisch aan de isOn=true->output=0-correctie
-                        # hierboven lezen we de rauwe relais-output; staat die fysiek AAN
-                        # (out_val>0, en geen vent-unit op rust), dan is de boot-'false'
-                        # onbetrouwbaar en houden we AAN vast.
+                        # ON->OFF runtime transition with output cross-check: after a
+                        # dSS restart getState can return isOn=false for actuators that
+                        # are physically ON. This path is not covered by the startup
+                        # settle check, so read the raw relay output; if it is
+                        # physically ON (out > 0, not a resting vent unit) keep ON.
                         #
-                        # Bus-last begrenzen (externe review, 22 okt 2026). Zolang isOn
-                        # 'false' blijft terwijl de output >0 is, blijven we AAN houden —
-                        # dus blijft old_on True en vuurt deze tak ELKE ronde opnieuw (het
-                        # is dan geen eenmalige wissel meer maar een aanhoudend herstel-
-                        # venster). Zonder rem zou dat per actor elke ronde een
-                        # getOutputValue kosten, precies op een net-herstarte dSS. We
-                        # hergebruiken daarom de half-rate-vlag van de divergentie-set
-                        # (skip_divergent_cycle): op een overslag-ronde lezen we NIET maar
-                        # houden we de AAN-stand vast (resolved=old_on). Omdat we hier
-                        # alleen zijn met old_on True (een eerdere echte UIT had old_on al
-                        # op False gezet, dan raken we deze tak niet), is overslaan veilig:
-                        # een gemiste UIT komt via het event-pad binnen of hooguit één
-                        # niet-overslaande ronde later. Staat half-rate uit, dan lezen we
-                        # elke ronde (ongewijzigd gedrag).
+                        # Bus load: while isOn stays 'false' with output > 0 this branch
+                        # fires every round, so on a half-rate skip round keep the ON
+                        # state without reading. A missed OFF arrives via events or one
+                        # non-skip round later.
                         if skip_divergent_cycle:
                             resolved = old_on
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s) AAN->UIT: half-rate overslag-ronde "
-                                "-> getOutputValue overgeslagen, stand blijft %s",
+                                "[DS-DEBUG] Joker actuator %s (%s) ON->OFF: half-rate skip round "
+                                "-> getOutputValue skipped, state stays %s",
                                 dsuid, dev.get("name", ""), old_on,
                             )
                             self._device_on_states[dsuid] = resolved
@@ -1052,129 +884,107 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                         except Exception as err:
                             self._bus_errors_this_cycle += 1
                             _LOGGER.debug(
-                                "Joker-actor AAN->UIT getOutputValue faalde %s: %s", dsuid, err
+                                "Joker actuator ON->OFF getOutputValue failed %s: %s", dsuid, err
                             )
                         vent_rest = (
                             dsuid in vent_dsuids and _vent_output_is_off(trans_out_val)
                         )
                         if trans_out_val > 0 and not vent_rest:
-                            # Relais fysiek AAN -> 'false' is onbetrouwbaar (dSS-boot). AAN houden.
+                            # Relay physically ON -> 'false' is unreliable (dSS boot). Keep ON.
                             resolved = True
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s) AAN->UIT: getState.isOn=false maar "
-                                "getOutputValue=%s (relais fysiek AAN) -> 'false' genegeerd, blijft AAN",
+                                "[DS-DEBUG] Joker actuator %s (%s) ON->OFF: getState.isOn=false but "
+                                "getOutputValue=%s (relay physically ON) -> 'false' ignored, stays ON",
                                 dsuid, dev.get("name", ""), trans_out_val,
                             )
                         elif trans_out_val < 0:
-                            # Mislezing (-1): geen conclusie. Verwerp de dubieuze 'false' en
-                            # houd de vorige AAN-stand (= old_on) tot een geslaagde read.
-                            # Mirrort de misread-afhandeling van de isOn=true-divergentietak.
+                            # Misread (-1): no conclusion. Reject the doubtful 'false' and keep the
+                            # previous ON state (= old_on) until a successful read.
                             resolved = old_on
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s) AAN->UIT getOutputValue mislezen "
-                                "(-1) -> stand gehouden op %s (dubieuze 'false' verworpen)",
+                                "[DS-DEBUG] Joker actuator %s (%s) ON->OFF getOutputValue misread "
+                                "(-1) -> state kept at %s (doubtful 'false' rejected)",
                                 dsuid, dev.get("name", ""), old_on,
                             )
                         else:
-                            # Output 0 (of vent-unit op rust): echt UIT. 'false' bevestigd.
+                            # Output 0 (or vent unit at rest): really OFF, 'false' confirmed.
                             resolved = is_on
                             _LOGGER.debug(
-                                "[DS-DEBUG] Joker-actor %s (%s) AAN->UIT: getOutputValue=%s "
-                                "(relais fysiek UIT) -> UIT bevestigd",
+                                "[DS-DEBUG] Joker actuator %s (%s) ON->OFF: getOutputValue=%s "
+                                "(relay physically OFF) -> OFF confirmed",
                                 dsuid, dev.get("name", ""), trans_out_val,
                             )
 
                     self._device_on_states[dsuid] = resolved
                     if old_on is None:
-                        # Diagnostiek (René, 22 aug 2026, beta16). René meldde een actor die
-                        # fysiek UIT staat maar getState.isOn=true geeft (ook in de browser) —
-                        # het spiegelbeeld van de pre-settle 'false'. Om te kunnen beslissen
-                        # welke bron klopt lezen we bij de allereerste seed ook de rauwe
-                        # relais-output (getOutputValue, 0..255) uit en loggen we beide naast
-                        # elkaar. GEEN gedragswijziging: de seed blijft getState.isOn; dit is
-                        # puur een meetregel zodat we isOn tegen de echte relais-output kunnen
-                        # ijken (zoals de settle-tak dat voor de 'false' al doet).
+                        # Diagnostics only: on the first seed also read the raw relay
+                        # output and log it next to getState.isOn. The seed itself stays
+                        # getState.isOn.
                         seed_out_val = -1
                         try:
                             seed_out_val = await self.api.get_device_output_value(dsuid)
                         except Exception as err:
                             _LOGGER.debug(
-                                "Joker-actor seed getOutputValue faalde %s: %s", dsuid, err
+                                "Joker actuator seed getOutputValue failed %s: %s", dsuid, err
                             )
                         _LOGGER.debug(
-                            "[DS-DEBUG] Joker-actor %s live output-stand: getState=%s "
+                            "[DS-DEBUG] Joker actuator %s live output state: getState=%s "
                             "outputValue=%s (seed=getState)",
                             dsuid, is_on, seed_out_val,
                         )
-                        # Ventilatie-uitgang op rustniveau (raw ~13 = 5%): getState.isOn
-                        # geeft 'true', maar fysiek staat de ventilatie UIT. Seed de switch
-                        # meteen als UIT zodat hij ná herstart niet ten onrechte AAN toont
-                        # (de "verkeerde beginwaarde" die René meldde). SEED-DIAG beta40.
+                        # Ventilation output at rest level (raw ~13 = 5%): isOn says 'true' but the
+                        # ventilation is physically OFF; seed the switch as OFF.
                         if is_on and dsuid in vent_dsuids and _vent_output_is_off(seed_out_val):
                             resolved = False
                             self._device_on_states[dsuid] = False
                             _LOGGER.info(
-                                "Ventilatie-UMR200 %s (%s): getState.isOn=true maar output raw=%s "
-                                "op/onder %d%%-rustdrempel -> switch geseed als UIT (gelijk aan "
-                                "ventilatiestatus-sensor)",
+                                "Ventilation UMR200 %s (%s): getState.isOn=true but output raw=%s "
+                                "at/below %d%% rest threshold -> switch seeded as OFF (matches "
+                                "ventilation status sensor)",
                                 dsuid[:12], dev.get("name", ""), seed_out_val,
                                 VENTILATION_ON_THRESHOLD_PCT,
                             )
                         elif is_on and seed_out_val == 0:
-                            # REGRESSIE-FIX beta8 (René, 20 okt 2026). Een niet-ventilatie
-                            # Joker-actor die bij de seed getState.isOn=true maar
-                            # getOutputValue=0 geeft, staat fysiek UIT. Tot beta7 corrigeerde
-                            # de seed alléén ventilatie-units; een gewone divergente actor bleef
-                            # op resolved=is_on=True staan. De voorstel-3-skip (beta7) sloeg dan
-                            # op de eerste runtime-cyclus de getOutputValue-read over
-                            # (old_on==is_on==true en nog niet in de divergentie-set), waarna de
-                            # status de foute isOn=true volgde (bv. switch.garage_vorstvrijlint,
-                            # switch.badkamer_e_radiator_badkamer stonden ten onrechte AAN).
-                            # Door de seed meteen naar UIT te corrigeren wordt old_on False;
-                            # de skip (old_on==is_on) vervalt dan vanzelf en de runtime-cyclus
-                            # leest de actor weer uit (en telt 'm in de samenvattende WARNING).
+                            # A non-ventilation actuator with isOn=true but
+                            # getOutputValue=0 at seed is physically OFF. Seeding OFF
+                            # makes old_on False, so the runtime skip (old_on == is_on)
+                            # does not apply and the next cycle reads it again.
                             resolved = False
                             self._device_on_states[dsuid] = False
                             _LOGGER.info(
-                                "Joker-actor %s (%s): getState.isOn=true maar getOutputValue=0 "
-                                "(relais fysiek UIT) -> switch geseed als UIT",
+                                "Joker actuator %s (%s): getState.isOn=true but getOutputValue=0 "
+                                "(relay physically OFF) -> switch seeded as OFF",
                                 dsuid[:12], dev.get("name", ""),
                             )
                     elif old_on != resolved:
-                        # Externe wijziging die geen callScene-event opleverde (of gemist
-                        # tijdens een event-loop reconnect): de 30s live getState-refresh
-                        # vangt 'm alsnog op.
+                        # External change without a callScene event (or missed during an event-loop
+                        # reconnect), caught by the live getState refresh.
                         _LOGGER.info(
-                            "Joker-actor output CHANGED (extern, live getState): %s (%s) on=%s (was %s)",
+                            "Joker actuator output CHANGED (external, live getState): %s (%s) on=%s (was %s)",
                             dsuid[:12], dev.get("name", ""), resolved, old_on,
                         )
                 except Exception as err:
-                    _LOGGER.debug("Joker-actor live state fetch faalde %s: %s", dsuid, err)
+                    _LOGGER.debug("Joker actuator live state fetch failed %s: %s", dsuid, err)
 
-        # Eén samenvattende WARNING per cyclus met het aantal + namen van de nieuw
-        # gedetecteerde divergente actoren (René punt 6, 19 okt 2026). De per-actor
-        # details staan op DEBUG. Een blijvende divergentie wordt zo nog steeds elke
-        # poll gecorrigeerd, maar vult het log niet langer bij elke herstart.
+        # One summary line per cycle with count and names of newly divergent
+        # actuators; per-actuator details are at DEBUG.
         if newly_divergent:
-            # Onderscheid de eerste vangnet-cyclus na de setup van normaal bedrijf
-            # (René, 10 nov 2026). Bij elke herstart is _joker_divergence_warned leeg,
-            # dus de eerste runtime-vangnetronde (_joker_confirm_run == 1) ziet alle op
-            # dat moment al divergente actoren als 'nieuw'. Dat is geen divergentie die
-            # TIJDENS bedrijf ontstond -> log die op INFO. Alleen divergentie die later,
-            # tijdens normaal bedrijf, nieuw opkomt blijft WARNING.
+            # The first runtime cycle after setup sees every already-divergent actuator as
+            # new (the set starts empty), so log that at INFO; only divergence that appears
+            # during operation is a WARNING.
             first_runtime_cycle = not confirm_startup and self._joker_confirm_run == 1
             log = _LOGGER.info if first_runtime_cycle else _LOGGER.warning
             log(
-                "DIVERGENTIE (%s): %d actor(en) melden getState.isOn=true terwijl de relais-"
-                "output fysiek UIT staat -> gecorrigeerd naar UIT: %s (details op DEBUG)",
-                "eerste vangnet-cyclus na herstart" if first_runtime_cycle else "tijdens bedrijf",
+                "DIVERGENCE (%s): %d actuator(s) report getState.isOn=true while the relay "
+                "output is physically OFF -> corrected to OFF: %s (details at DEBUG)",
+                "first safety-net cycle after restart" if first_runtime_cycle else "during operation",
                 len(newly_divergent), ", ".join(newly_divergent),
             )
 
         if not pending_confirm:
             return
 
-        # Laat de dSS de ds485-bus even herscannen en her-lees dan de dubieuze 'false's.
+        # Let the dSS rescan the ds485 bus, then re-read the doubtful 'false' values.
         await asyncio.sleep(JOKER_STARTUP_SETTLE_SECONDS)
         for zone_id, dsuid, dev in pending_confirm:
             is_on = False
@@ -1182,17 +992,17 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             try:
                 is_on = await self.api.get_device_state(dsuid)
             except Exception as err:
-                _LOGGER.debug("Joker-actor settle getState faalde %s: %s", dsuid, err)
-            # Onafhankelijke kruis-check: de rauwe relais-output (0..255). >0 = relais AAN,
-            # ook als getState.isOn nog 'false' teruggeeft. Rescue-t een valse boot-'false'.
+                _LOGGER.debug("Joker actuator settle getState failed %s: %s", dsuid, err)
+            # Independent cross-check: raw relay output (0..255), > 0 = relay ON even if
+            # getState.isOn is still 'false'. Rescues a false boot 'false'.
             try:
                 out_val = await self.api.get_device_output_value(dsuid)
             except Exception as err:
-                _LOGGER.debug("Joker-actor settle getOutputValue faalde %s: %s", dsuid, err)
+                _LOGGER.debug("Joker actuator settle getOutputValue failed %s: %s", dsuid, err)
             resolved = bool(is_on) or (out_val > 0)
             self._device_on_states[dsuid] = resolved
             _LOGGER.debug(
-                "[DS-DEBUG] Joker-actor %s live output-stand (na settle): getState=%s "
+                "[DS-DEBUG] Joker actuator %s live output state (after settle): getState=%s "
                 "outputValue=%s -> %s",
                 dsuid, is_on, out_val, resolved,
             )
@@ -1211,7 +1021,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             return
 
         # NB: per-device power/energy is NOT read here — getDevices only returns a stale
-        # cache (often 0 W). Live values come from _power_poll_loop (getSensorValue2).
+        # cache (often 0 W). Live values come from deviceSensorValue events.
 
         # Parse binary inputs (1=active, 2=inactive)
         all_states: dict[str, int] = {}
@@ -1230,16 +1040,11 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 "output_mode": int(dev.get("outputMode", 0) or 0),
             }
 
-            # LET OP: de OUTPUT-stand van een Joker-ACTOR (de switch) wordt hier
-            # BEWUST NIET (meer) uit dev["on"] gezet. getDevices levert een gecachte
-            # "on" die stale is (de dSS herscant de ds485-bus niet per poll) — precies
-            # daarom seeden we bij (her)start de switch al LIVE via getState
-            # (fetch_joker_actuator_states). Deze fast-poll (elke 5s) overschreef die
-            # live-waarde daarna weer met de stale cache → switch klapte "na enige tijd"
-            # terug naar fout (René, SW-KL200 e-radiator, 22 aug 2026). De OUTPUT-stand
-            # komt nu uit: (1) live getState bij startup, (2) callScene-events, en
-            # (3) een live getState-refresh in de 30s-hoofdpoll (fetch_joker_actuator_states).
-            # Deze snelle poll blijft alleen voor de BINAIRE INGANG (hieronder).
+            # The OUTPUT state of a Joker actuator (switch) is deliberately NOT taken from
+            # dev["on"]: getDevices returns a stale cache and would overwrite the live value.
+            # Output state comes from live getState at startup, callScene events and the
+            # live getState refresh (fetch_joker_actuator_states). This poll only handles
+            # the binary INPUT (below).
 
         # Log poll results for debugging (every poll cycle at debug level)
         binary_devices = {d: dev for d, dev in self.devices.items() if dev.get("binary_inputs")}
@@ -1261,7 +1066,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     list(all_states.keys())[:5] if not all_states.get(dsuid) else "matched",
                 )
                 continue
-            # dSS binary input: 1=active, 2=inactive → INPUT-slot (leest de binary_sensor)
+            # dSS binary input: 1=active, 2=inactive -> INPUT slot (read by binary_sensor)
             is_active = (bi_state == 1)
             old_state = self._device_input_states.get(dsuid)
             self._device_input_states[dsuid] = is_active
@@ -1284,7 +1089,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         skip_temp_prefetch: when True, skip the getTemperatureControlValues
         pre-fetch because the caller already fetched it this cycle (the main
         poll _async_update_data does so before calling us). Removes a duplicate
-        apartment-wide dSS call per poll cycle (René, 25 aug 2026).
+        apartment-wide dSS call per poll cycle.
         """
         if not self.pro_enabled:
             return
@@ -1304,11 +1109,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("Pre-fetch temperature values failed: %s", err)
 
         for zone_id, zone_info in self.zones.items():
-            # Fetch config once per zone: zones met bevestigde klimaatregeling
-            # zitten in _climate_config, zones die bevestigd GEEN regeling
-            # hebben in _climate_config_checked. Beide worden overgeslagen, zodat
-            # we niet elke vangnet-cyclus opnieuw getTemperatureControlConfig2
-            # aanroepen voor zones waarvan het antwoord al bekend is.
+            # Fetch config once per zone: zones with confirmed climate control are in
+            # _climate_config, zones confirmed WITHOUT control in _climate_config_checked;
+            # both are skipped so known answers are not re-queried every cycle.
             if (
                 zone_id not in self._climate_config
                 and zone_id not in self._climate_config_checked
@@ -1325,11 +1128,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     if _is_climate_control_active(control_mode):
                         self._climate_config[zone_id] = config
                     else:
-                        # Succesvolle call, maar geen actieve klimaatregeling:
-                        # onthoud dit zodat we deze zone niet elke cyclus opnieuw
-                        # bevragen. Alleen bij een geslaagde call (niet in de
-                        # except-tak), zodat een tijdelijke dSS-fout retrybaar
-                        # blijft.
+                        # Successful call but no active climate control: remember it. Only on
+                        # success (not in the except branch), so a transient dSS error is retried.
                         self._climate_config_checked.add(zone_id)
                 except DigitalStromApiError as err:
                     _LOGGER.debug(
@@ -1392,7 +1192,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         Returns the raw getSensorValues response so the caller can hand it to
         fetch_outdoor_weather and avoid a second identical apartment-wide call
-        in the same poll cycle (René, 25 aug 2026)."""
+        in the same poll cycle."""
         if not self.pro_enabled:
             return None
         try:
@@ -1402,9 +1202,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 zid = zone_data.get("id")
                 if zid:
                     self._zone_sensors[zid] = zone_data
-            # Mark this cycle's apartment cache as fresh. The actual per-device
-            # mapping is done once, by fetch_device_sensors() which runs right
-            # after this in the poll cycle — no double mapping (René, 26 aug 2026).
+            # Mark this cycle's apartment cache as fresh. The per-device mapping is done
+            # once, by fetch_device_sensors() right after this in the poll cycle.
             self._zone_sensors_fresh = True
             return data
         except DigitalStromApiError:
@@ -1420,35 +1219,29 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         try:
             if not self._circuits:
                 all_circuits = await self.api.get_circuits()
-                # Diagnose-hulp: alle circuits + hwName + dSUID (DEBUG).
+                # Diagnostics: all circuits + hwName + dSUID (DEBUG).
                 _LOGGER.debug(
-                    "Alle circuits van de dSS (%d): %s",
+                    "All dSS circuits (%d): %s",
                     len(all_circuits),
                     " | ".join(f"{c.get('name','?')} [hw={c.get('hwName','?')}] dsuid={(c.get('dSUID','') or '')[:18]}"
                                for c in all_circuits),
                 )
-                # dSM20/dSM25 meten. dSM11 is EOL -> overslaan. dSM12 is wel ondersteund en
-                # levert via metering/getLatest geldige W en Wh (geverifieerd op een
-                # dSM12-only installatie) -> niet langer uitgesloten. De dSM-energie-corruptie
-                # die hier eerder speelde kwam van getSensorValue2-bus-starvation, die nu
-                # apart is opgelost (per-device power = events-only); dSM12-metering is veilig.
+                # dSM20/dSM25/dSM12 meter; dSM11 is EOL and skipped. dSM12 returns valid W
+                # and Wh via metering/getLatest.
                 self._circuits = [
                     c for c in all_circuits
                     if c.get("hwName", "").startswith("dSM")
                     and not c.get("hwName", "").startswith("dSM11")
                 ]
                 _LOGGER.info(
-                    "Gemeten dSM-meters (na filter): %d — %s",
+                    "Metered dSM meters (after filter): %d — %s",
                     len(self._circuits),
-                    ", ".join(f"{c.get('name','')} [{c.get('hwName','')}]" for c in self._circuits) or "(geen)",
+                    ", ".join(f"{c.get('name','')} [{c.get('hwName','')}]" for c in self._circuits) or "(none)",
                 )
-            # Fetch power + cumulative energy voor ALLE meters in 2 calls i.p.v.
-            # 2 per circuit. metering/getLatest met from=.meters(all) geeft één
-            # value-entry per meter terug, elk getagd met zijn eigen dSUID én dsid.
-            # Geverifieerd tegen een echte dSS-respons: het dSUID-veld in de entry
-            # is exact gelijk aan circuit["dSUID"] (bv. ...0000003c900), dus we
-            # koppelen 1-op-1 zonder te gokken. type=energy (Wh) blijft een aparte
-            # call — power en energie kunnen niet in één respons.
+            # Fetch power + cumulative energy for ALL meters in 2 calls instead of 2 per
+            # circuit. metering/getLatest with from=.meters(all) returns one entry per meter,
+            # tagged with its dSUID (equal to circuit["dSUID"]), so they map 1:1. Energy
+            # (Wh) needs a separate call.
             def _index_by_id(values: list[dict] | None) -> dict[str, dict]:
                 idx: dict[str, dict] = {}
                 for v in values or []:
@@ -1463,8 +1256,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             except DigitalStromApiError:
                 pass
             try:
-                # Genormaliseerde metering-API (Wh) — getEnergyMeterValue gaf een raw
-                # waarde met model-afhankelijke eenheid. metering type=energy = consistent.
+                # Normalised metering API (Wh); getEnergyMeterValue returned a raw value with
+                # a model-dependent unit.
                 e_all = await self.api.get_metering_latest(
                     meter_dsuid=".meters(all)", meter_type="energy"
                 )
@@ -1480,9 +1273,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     continue
                 pv = p_idx.get(dsuid)
                 ev = e_idx.get(dsuid)
-                # Vangnet: zit een meter niet in de bulk-respons, haal hem gericht
-                # per-dSM op. Zo verliezen we nooit stilletjes een Energie-sensor —
-                # in het normale geval blijft het bij 2 calls per cyclus.
+                # Fallback: a meter missing from the bulk response is fetched per dSM, so an
+                # energy sensor is never silently lost. Normally it stays at 2 calls per cycle.
                 if pv is None:
                     try:
                         r = await self.api.get_metering_latest(
@@ -1505,7 +1297,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     wh = ev.get("value")
                     if wh and wh > 0:
                         self._circuit_energy_wh[dsuid] = int(wh)
-                # Diagnose-hulp: gekoppelde metering-entry per dSM (DEBUG).
+                # Diagnostics: matched metering entry per dSM (DEBUG).
                 _LOGGER.debug(
                     "dSM-meter %s [%s] dsuid=%s → power=%s | energy=%s",
                     circuit.get("name", ""), hw, dsuid, pv, ev,
@@ -1548,7 +1340,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         )
 
     async def fetch_timed_events(self) -> None:
-        """Fetch dSS Timed Events (Configurator timers / klokken)."""
+        """Fetch dSS Timed Events (Configurator timers)."""
         try:
             entries = await self.api.get_timed_events()
         except DigitalStromApiError as err:
@@ -1692,7 +1484,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         This is the exact same data the FREE per-zone loop would gather, so for
         PRO installs it lets us skip the extra get_zone_sensor_values call per
         zone every cycle — that apartment-wide call runs anyway for the outdoor/
-        climate read (René, 26 aug 2026)."""
+        climate read."""
         found_count = 0
         for zone_id, zone_info in self.zones.items():
             zone_data = self._zone_sensors.get(zone_id)
@@ -1709,14 +1501,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         PRO: reuse the apartment-wide getSensorValues that fetch_sensor_data()
         fetched EARLIER THIS SAME cycle (self._zone_sensors) and map it once —
-        no per-zone get_zone_sensor_values calls. The freshness flag guards
-        against two things René flagged (26 aug 2026): (1) it maps only the
-        current cycle's data, so PRO no longer maps last cycle's stale cache
-        here and then remaps fresh in fetch_sensor_data — one mapping per cycle;
-        (2) if the apartment fetch structurally failed this cycle (network
-        hiccup, licence expiring mid-run) the flag stays False, so we fall back
-        to the per-zone vangnet loop instead of silently reusing an ageing
-        cache. FREE: the per-zone loop is the only option (get_zone_sensor_values
+        no per-zone get_zone_sensor_values calls. The freshness flag ensures
+        (1) only the current cycle's data is mapped, once per cycle, and (2) if
+        the apartment fetch failed this cycle the per-zone loop runs instead of
+        reusing an ageing cache. FREE: the per-zone loop is the only option (get_zone_sensor_values
         is license-free; get_sensor_values is PRO-only), so it always runs for
         free installs."""
         if self.pro_enabled and self._zone_sensors_fresh:
@@ -1732,32 +1520,16 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             found_count += self._map_zone_sensor_data(zone_id, zone_info, data)
 
         _LOGGER.debug("Polled %d sensor values from zone API", found_count)
-        # Power/energy polling runs in _power_poll_loop (background task) — not here.
-        # Polling here would block the DataUpdateCoordinator refresh on large installations.
-
-    async def _poll_device_power_sensors(self, energy: bool = False) -> None:
-        """Per-device getSensorValue2 polling — UITGESCHAKELD (v3.3.22).
-
-        Op grote installaties veroorzaakte asyncio.gather() honderden parallelle
-        requests naar de dSS. SW-series apparaten ondersteunen getSensorValue2 niet
-        → 403 Forbidden flood → dSS overbelast en onbereikbaar.
-
-        Per-device waarden worden nu uitsluitend via deviceSensorValue events
-        bijgewerkt (event-driven, dSS pusht zelf). Zone-/circuit-level energie
-        via fetch_circuit_data() werkt gewoon door.
-        """
-        _LOGGER.debug("Per-device power poll skipped (disabled in v3.3.22)")
+        # Per-device power/energy is event-driven only (see _power_poll_loop).
 
     async def _power_poll_loop(self) -> None:
         """Per-device power polling is DISABLED — events only (deviceSensorValue).
 
         getSensorValue2 is an expensive SERIAL s485-bus read (~1.4s each). Polling it
-        STARVES the dSS metering controller (dSS-log: "Metering pollLoop exceeded 1s
-        budget" + "deltaEnergy: too long delay → setting new baseline"), wat de dSM-energie
-        op nieuwere meters (dSM20/25) corrupt maakt. Per-device vermogen komt daarom nu
-        UITSLUITEND uit de dSS-eigen deviceSensorValue-events; de dSM-meters leveren het
-        per-circuit vermogen/energie. Zo vechten de twee niet om de bus."""
-        _LOGGER.info("Per-device power: events-only (geen getSensorValue2-polling, bus vrij voor metering)")
+        STARVES the dSS metering controller and corrupts dSM energy on newer meters
+        (dSM20/25). Per-device power therefore comes only from deviceSensorValue
+        events; the dSM meters provide per-circuit power/energy."""
+        _LOGGER.info("Per-device power: events-only (no getSensorValue2 polling, bus free for metering)")
         return
 
     async def fetch_device_power_sensors(self) -> None:
@@ -1765,7 +1537,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         getSensorValue2 is an expensive s485-bus read (~1.4s each); doing a live round for
         all metering devices here BLOCKED setup for minutes on large installs. Live values
-        come from _power_poll_loop in the background (rotating, gentle)."""
+        come from deviceSensorValue events."""
         seeded = 0
         for dsuid, dev in self.devices.items():
             for sensor in dev.get("sensors", []):
@@ -1827,9 +1599,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
            GROUP_COOLING (9) always mean temperature control, regardless of mode
         3. Temperature values (TemperatureValue / NominalValue) as last resort
         """
-        # Memoize: eenmaal-klimaatzone = blijft-klimaatzone. Zo blijft de per-zone
-        # status (incl. ControlValue/regelwaarde) gepolld nadat de dSS naar koelen
-        # schakelt (waar getTemperatureControlConfig2 ControlMode=0 teruggeeft).
+        # Memoize: once a climate zone, always a climate zone, so the per-zone status
+        # (incl. ControlValue) stays polled after the dSS switches to cooling
+        # (where getTemperatureControlConfig2 returns ControlMode=0).
         if zone_id in self._temp_control_zones:
             return True
 
@@ -1937,11 +1709,12 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         return self.get_current_temperature(zone_id)
 
     def get_control_value(self, zone_id: int) -> float | None:
-        """Get the zone control value (signed): NEGATIEF = koelvraag,
-        POSITIEF = verwarmvraag (de dSS-vloerklep-aansturing). Werkt zo ook in
-        koelmodus. Bron: apartement getTemperatureControlValues eerst, anders de
-        per-zone getTemperatureControlStatus (die ook gevuld is als de apartement-
-        poll ControlMode=0 teruggeeft, bv. tijdens koelen)."""
+        """Get the signed zone control value: negative = cooling, positive = heating.
+
+        Also works in cooling mode. Source: apartment getTemperatureControlValues
+        first, else the per-zone getTemperatureControlStatus (filled even when the
+        apartment poll returns ControlMode=0, e.g. while cooling).
+        """
         data = self._temperatures.get(zone_id)
         if data and data.get("ControlValue") is not None:
             return data["ControlValue"]
@@ -2000,7 +1773,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
     @property
     def timed_events(self) -> dict[str, dict]:
-        """Configurator timers / klokken."""
+        """Configurator timers."""
         return self._timed_events
 
     def get_timed_event(self, event_id: str) -> dict | None:
@@ -2095,11 +1868,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             if dev and dev.get("name"):
                 suffix = parts[-1].replace("_", " ").title()
                 return f"{dev['name']} {suffix}"
-        # Apartment-level state (geen dev.-prefix), of een dev-state die we niet
-        # konden oplossen: gebruik een bekende vertaalsleutel/label, en val anders
-        # terug op een opgeschoonde naam (underscores -> spaties, hoofdletters).
-        # Zo toont geen enkele entiteit nog een rauwe technische sleutel of een
-        # underscore als friendly_name (René, 10 nov 2026).
+        # Apartment-level state (no dev. prefix) or an unresolved dev state: use a
+        # known translation key/label, else a cleaned name (underscores -> spaces,
+        # capitalised), so no entity shows a raw technical key.
         if state_name in USER_STATE_LABELS:
             return USER_STATE_LABELS[state_name]
         return state_name.replace("_", " ").title()
@@ -2109,18 +1880,16 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         return self._device_sensor_values.get(dsuid, {}).get(sensor_type)
 
     def zone_on_after_scene(self, zone_id: int, group: int, scene: int) -> bool:
-        """Bepaal of een zone 'aan' is na een callScene, met area-besef (#26).
+        """Decide whether a zone is on after a callScene, area-aware (#26).
 
-        DS stuurt bij het uitschakelen van één area een area-uit-scene (1-4); dat
-        zet maar dat ene area uit. De vroegere logica (is_on = scene != 0) zag die
-        scenes als 'aan' -> lamp bleef in HA hangen. Nu:
-          - scene 0 (SCENE_OFF): hele zone uit;
-          - area-aan (6-9): dat area aan -> zone aan;
-          - area-uit (1-4): dat area uit -> zone uit zodra ALLE bekende areas uit
-            zijn (tenzij de zone via een preset 'broadcast'-aan staat);
-          - elke andere scene (presets): hele zone aan.
-        Bij twijfel (area-uit terwijl niets getrackt is) valt 'aan' terug op het
-        broadcast-vlag -> nooit een regressie t.o.v. het oude gedrag.
+        Switching off one area sends an area-off scene (1-4) that turns only that
+        area off:
+          - scene 0 (SCENE_OFF): whole zone off;
+          - area on (6-9): that area on -> zone on;
+          - area off (1-4): that area off -> zone off once ALL known areas are off
+            (unless the zone is on via a preset 'broadcast');
+          - any other scene (presets): whole zone on.
+        If unsure (area off with nothing tracked) 'on' follows the broadcast flag.
         """
         key = (zone_id, group)
         if scene == SCENE_OFF:
@@ -2134,7 +1903,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             areas = self._zone_areas_on.setdefault(key, set())
             areas.discard(AREA_OFF_SCENES[scene])
             return bool(areas) or self._zone_broadcast_on.get(key, False)
-        # Elke andere scene = hele-zone-preset -> aan
+        # Any other scene = whole-zone preset -> on
         self._zone_broadcast_on[key] = True
         return True
 
@@ -2216,35 +1985,27 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         is_on on the switch reads the real addon-state back on the next fetch,
         so if the dSS ignores the write the switch returns to its true state.
         """
-        # /json/state/set adresseert een state op z'n NAAM. We wisten alleen nog
-        # niet ZEKER onder welke naam de dSS een handmatige custom-state registreert:
-        # het numerieke id (beta8) en de DISPLAY-naam (beta9) werden BEIDE geweigerd
-        # met "Not allowed or not existing system state name:<...>" (René 20 aug).
-        # Daarom raden we niet nog een derde naam, maar PROBEREN we systematisch de
-        # eindige set echte identifiers die de dSS ons zélf voor deze state gaf, in
-        # volgorde van waarschijnlijkheid, en gebruiken we de eerste die de dSS
-        # accepteert. Elke poging + dSS-antwoord wordt gelogd, zodat één schakelactie
-        # de juiste naam definitief blootlegt (of aantoont dat het geen naam-, maar
-        # een addon-scope-probleem is).
+        # /json/state/set addresses a state by NAME, and it is not certain under which
+        # name the dSS registers a manual custom state. So try the finite set of real
+        # identifiers the dSS gave for this state, most likely first, and use the first
+        # one it accepts. Every attempt + dSS answer is logged.
         cs = self._custom_states.get(state_id) or {}
         category = cs.get("category", "custom-states")
 
         if category != "custom-states":
-            # Sensor-/computed-categorieën: completeName is en blijft de sleutel.
+            # Sensor/computed categories: completeName is the key.
             write_name = cs.get("lookup_key") or state_id
             _LOGGER.debug("[DS-DEBUG] set_custom_state id=%s category=%s -> write_name=%s active=%s",
                          state_id, category, write_name, active)
             await self.api.set_custom_state(write_name, active)
         else:
-            # Kandidaat-namen (gede-dupliceerd, None's eruit), meest waarschijnlijk eerst.
-            # René's Network-capture bewees dat de dS-app de state adresseert op het
-            # NUMERIEKE id (name=1689278590) via de addon-parameter — dus id eerst.
-            # De andere namen blijven als robuuste fallback voor states die zich
-            # eventueel onder een andere sleutel registreren.
-            #  1) id            = numeriek id (== app-ground-truth)
-            #  2) runtime_name  = de naam waaronder /usr/addon-states de state kent
-            #  3) name          = display-naam
-            #  4) lookup_key    = completeName indien aanwezig
+            # Candidate names (deduplicated, None removed), most likely first. The dS app
+            # addresses the state by its NUMERIC id via the addon parameter, so id first;
+            # the others are fallbacks for states registered under another key.
+            #  1) id            = numeric id (what the dS app uses)
+            #  2) runtime_name  = name under which /usr/addon-states knows the state
+            #  3) name          = display name
+            #  4) lookup_key    = completeName if present
             candidates = []
             for cand in (state_id, cs.get("runtime_name"), cs.get("name"),
                          cs.get("lookup_key")):
@@ -2254,7 +2015,6 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                          "runtime_name=%s lookup_key=%s -> candidates=%s active=%s",
                          state_id, category, cs.get("name"), cs.get("runtime_name"),
                          cs.get("lookup_key"), candidates, active)
-            last_err: DigitalStromApiError | None = None
             write_name = None
             attempts: list[str] = []
             for cand in candidates:
@@ -2264,35 +2024,28 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     _LOGGER.debug("[DS-DEBUG] custom-state write ACCEPTED by dSS with name=%s", cand)
                     break
                 except DigitalStromApiError as err:
-                    last_err = err
                     attempts.append(f"name={cand!r} -> {err}")
                     _LOGGER.warning("[DS-DEBUG] custom-state write REJECTED with name=%s: %s", cand, err)
             if write_name is None:
-                # Geen enkele kandidaat werkte. beta8..10 logden de waarheid in
-                # APARTE regels (coordinator-ERROR + per-kandidaat-WARNING), maar
-                # René's log-paste begint steevast ÓP de switch-ERROR-regel, dus die
-                # losse regels vielen elke keer buiten de plak. Daarom vouwen we nu
-                # ALLES — versie, categorie, elke geprobeerde naam + het echte
-                # dSS-antwoord, en de live in de dSS geregistreerde addon-state-namen —
-                # in de ENE exception die switch.py logt. Zo bevat één regel de hele
-                # grondwaarheid, ook als er verder niets wordt meegeplakt, en bevestigt
-                # het "b11-diag" tegelijk dat deze build daadwerkelijk geladen is.
+                # No candidate worked: put everything (category, every name tried + the dSS
+                # answer, the addon state names registered in the dSS) into the ONE exception
+                # that switch.py logs, so a single log line holds the full picture.
                 try:
                     live = await self.api.get_addon_states("system-addon-user-defined-states")
                     registered = sorted(live.keys())
                 except DigitalStromApiError:
-                    registered = ["<addon-states query faalde>"]
+                    registered = ["<addon-states query failed>"]
                 _LOGGER.error(
-                    "[DS-DEBUG] custom-state write faalde voor id=%s met alle kandidaten %s. "
-                    "In de dSS geregistreerde addon-state-namen: %s",
+                    "[DS-DEBUG] custom-state write failed for id=%s with all candidates %s. "
+                    "Addon state names registered in the dSS: %s",
                     state_id, candidates, registered,
                 )
                 raise DigitalStromApiError(
-                    f"[b11-diag] custom-state id={state_id} category={category} "
-                    f"niet schrijfbaar via /json/state/set — dSS weigert ELKE identifier "
-                    f"(dit is geen naam-, maar een mechanisme/rechten-probleem: de state "
-                    f"bestaat en schakelt wél in de DS-app). Geprobeerd: [{'; '.join(attempts)}]. "
-                    f"Live geregistreerde addon-state-namen op de dSS: {registered}"
+                    f"custom-state id={state_id} category={category} "
+                    f"not writable via /json/state/set — the dSS rejects EVERY identifier "
+                    f"(a mechanism/permission issue, not a naming one: the state "
+                    f"exists and switches in the DS app). Tried: [{'; '.join(attempts)}]. "
+                    f"Addon state names registered on the dSS: {registered}"
                 )
 
         if state_id in self._custom_states:
@@ -2336,13 +2089,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             name = s.get("name", "")
             if not name:
                 continue
-            # René (26 okt 2026, vervolg): zone.N.light bij (her)start en elke
-            # cyclus doorzetten naar _zone_states.
-            # v4.2.9: alleen de positieve bevestiging `active` (is_on=True) wordt
-            # doorgezet. Een gePOLLde `inactive` forceert niets meer naar UIT --
-            # op firmware 1.19.13 rapporteert zone.N.light=inactive na een
-            # callScene(force=true) terwijl de zone fysiek brandt (issue #57/#63).
-            # Echte UIT-overgangen komen altijd als live stateChange-event binnen.
+            # Forward zone.N.light to _zone_states at (re)start and every cycle, but only
+            # the positive `active` (is_on=True). A polled `inactive` forces nothing OFF:
+            # firmware 1.19.13 reports inactive after callScene(force=true) while the zone is
+            # lit (#57, #63). Real OFF transitions always arrive as a live stateChange event.
             zl = _ZONE_LIGHT_STATE.match(name)
             if zl:
                 zl_zone = int(zl.group(1))
@@ -2363,7 +2113,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                         self.set_zone_state(zl_zone, GROUP_LIGHT, is_on=True)
                         light_changed = True
                         _LOGGER.debug(
-                            "fetch_dss_states: zone.%d.light=active -> licht AAN",
+                            "fetch_dss_states: zone.%d.light=active -> light ON",
                             zl_zone,
                         )
                 continue
@@ -2388,8 +2138,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         data: an already-fetched getSensorValues response to reuse instead of
         making a fresh call. The main poll passes the result of
-        fetch_sensor_data() here so getSensorValues runs only once per cycle
-        (René, 25 aug 2026). Standalone callers pass nothing and we fetch."""
+        fetch_sensor_data() here so getSensorValues runs only once per cycle.
+        Standalone callers pass nothing and we fetch."""
         try:
             res = data if data is not None else await self.api.get_sensor_values()
             outdoor = res.get("outdoor", {}) if isinstance(res, dict) else {}
@@ -2505,29 +2255,12 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         """SW-UMR200 actuators whose output is configured for VENTILATION.
 
         Identified by hwInfo (the UMR200 hardware) AND membership of the dS
-        ventilation group (GROUP_VENTILATION = 10). René (28 aug 2026): a
-        UMR200 configured as yellow (light, group 1) or black (Joker, group 8)
-        must NOT get ventilation entities — only outputs that actually drive a
-        ventilation unit. beta33 gated on hwInfo alone and so mislabelled every
-        UMR200 (light/Joker included) as ventilation, with sensor/switch names
-        wrongly containing "ventilatie". Gating on the colour group fixes that.
-
-        René (28 aug 2026, correctie): his two Overloop outputs are configured
-        as *Woningventilatie* in the dSS — a function of the blue climate colour
-        group, NOT Joker — yet their device groups array surfaces only group 8,
-        not GROUP_VENTILATION (10). The beta40 SEED-DIAG pinned the root cause:
-        such an output reports ``groups=[8, 64]``. René confirmed (28 aug 2026)
-        that de dSS group 64 (GROUP_HOME_VENTILATION) AUTOMATICALLY zodra een
-        UMR200-poort op de blauwe Woningventilatie-functie wordt gezet. Group 64
-        is therefore a reliable automatic marker: any UMR200 output carrying it
-        is admitted without needing the manual whitelist.
-
-        The opt-in ``self.extra_ventilation_dsuids`` whitelist (options flow) is
-        kept as a harmless vangnet for exotic setups, but is no longer needed for
-        a standard Woningventilatie output. Default whitelist is empty → the
-        broad-mislabelling risk from beta33 (every UMR200 tagged as ventilation)
-        stays gone: a UMR200 configured as light (group 1) or plain Joker
-        (group 8 only, no 64) is still excluded.
+        ventilation group (GROUP_VENTILATION = 10) or home ventilation group
+        (GROUP_HOME_VENTILATION = 64, assigned automatically when an output is set
+        to the blue home-ventilation function; it then reports groups [8, 64]).
+        A UMR200 configured as light (group 1) or plain Joker (group 8 only) gets
+        no ventilation entities. The opt-in ``self.extra_ventilation_dsuids``
+        whitelist (options flow) remains a fallback for exotic setups.
         """
         out = []
         for dsuid, dev in self.devices.items():
@@ -2551,8 +2284,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         getOutputValue (0..255) is the direct relay read — independent of the
         stale getDevices ``on`` cache and of the isOn divergence that plagues
         Joker actors. For each UMR200 we read both output offsets (0 and 1) and
-        store raw + percentage. Runs on the ~1×/min vangnet cadence, so at most
-        2 extra calls per UMR200 per minute.
+        store raw + percentage. Runs on the safety-net cadence, so at most 2
+        calls per UMR200 per safety-net cycle.
         """
         for dev in self.get_umr200_devices():
             dsuid = dev.get("dsuid")
@@ -2560,28 +2293,20 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 continue
             per_offset: dict[int, dict] = {}
             for offset in VENTILATION_OUTPUT_OFFSETS:
-                # Dubbele read wegnemen (René, 20 okt 2026): las de jokerstap deze
-                # vangnet-cyclus de offset-0 relais-output al, hergebruik die i.p.v.
-                # offset 0 nog eens te lezen. Las de jokerstap deze unit NIET
-                # (isOn=false, read faalde, of read overgeslagen), dan is dsuid niet
-                # in _vent_offset0_fresh en lezen we hem hier gewoon zelf — veilig.
+                # If the joker step already read the offset-0 output this cycle, reuse it.
+                # Otherwise (isOn=false, read failed or skipped) the dsuid is not in
+                # _vent_offset0_fresh and it is read here.
                 if offset == 0 and dsuid in self._vent_offset0_fresh:
                     cached = self._ventilation_outputs.get(dsuid, {}).get(0)
                     if cached is not None:
                         per_offset[0] = cached
                     continue
-                # Rust-unit overslaan op een half-rate overslag-ronde (René, 22 okt
-                # 2026). Na een dSS-herstart geeft getState voor de UMR200's isOn=false;
-                # de jokerstap leest ze dan niet (geen divergentie) en vult
-                # _vent_offset0_fresh niet, zodat de ventilatiestap offset 0 ANDERS
-                # elke korte ronde zélf zou lezen (~3,6 s/unit). Staat de laatst bekende
-                # offset-0-output op rustniveau (fysiek UIT) én is de switch-stand False,
-                # dan valt er niets te corrigeren: houd de rust-waarde vast en lees hem
-                # op de overslag-ronde niet opnieuw. Een echte wijziging komt via de
-                # group-10/64-events binnen; zonder event is de waarde hooguit één extra
-                # vangnet-ronde (~één interval) oud, want half-rate slaat alleen de oneven
-                # ronden over. Behoud de cache in per_offset zodat de atomaire herschrijf
-                # onderaan (self._ventilation_outputs[dsuid] = per_offset) hem niet wist.
+                # Skip a resting unit on a half-rate skip round: after a dSS restart getState
+                # returns isOn=false for the UMR200s, so the joker step does not read them. If the
+                # last known offset-0 output is at rest level (physically OFF) and the switch is
+                # False, there is nothing to correct: keep the cached value. Real changes arrive
+                # via the group-10/64 events. Keep the cache in per_offset so the atomic rewrite
+                # below (self._ventilation_outputs[dsuid] = per_offset) does not drop it.
                 if offset == 0 and self._skip_divergent_cycle:
                     cached = self._ventilation_outputs.get(dsuid, {}).get(0)
                     if (
@@ -2591,9 +2316,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     ):
                         per_offset[0] = cached
                         _LOGGER.debug(
-                            "[DS-DEBUG] Ventilatie-UMR200 %s (%s): half-rate overslag-ronde, "
-                            "offset-0 op rustniveau (raw=%s) en switch UIT -> getOutputValue "
-                            "overgeslagen, stand blijft False (events dekken wijzigingen)",
+                            "[DS-DEBUG] Ventilation UMR200 %s (%s): half-rate skip round, "
+                            "offset 0 at rest level (raw=%s) and switch OFF -> getOutputValue "
+                            "skipped, state stays False (events cover changes)",
                             dsuid[:12], dev.get("name", ""), cached.get("raw"),
                         )
                         continue
@@ -2605,30 +2330,27 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 except Exception as err:
                     self._bus_errors_this_cycle += 1
                     _LOGGER.debug(
-                        "UMR200 %s (%s) getOutputValue offset=%d faalde: %s",
+                        "UMR200 %s (%s) getOutputValue offset=%d failed: %s",
                         dsuid[:12], dev.get("name", ""), offset, err,
                     )
-                    # René (19 okt 2026): "invalid parameter" (DS485d Socket Error
-                    # -17) is STRUCTUREEL — dat relaiskanaal bestaat niet op deze
-                    # unit. Blokkeer dat offset dan METEEN i.p.v. pas na
-                    # UMR200_OFFSET_FAIL_LIMIT pogingen; een echte transiente
-                    # dSS-hik (andere fouttekst) telt nog gewoon op tot de limiet.
+                    # "invalid parameter" (DS485d Socket Error -17) is structural: the relay
+                    # channel does not exist, so block the offset at once. Other (transient)
+                    # errors count up to UMR200_OFFSET_FAIL_LIMIT.
                     structural = DS485_INVALID_PARAMETER_MARKER in str(err).lower()
                     fails = self._umr200_offset_fail_counts.get(seed_key, 0) + 1
                     self._umr200_offset_fail_counts[seed_key] = fails
                     if (structural or fails >= UMR200_OFFSET_FAIL_LIMIT) and \
                             seed_key not in self._umr200_bad_offsets:
                         self._umr200_bad_offsets.add(seed_key)
-                        # Persistent bewaren zodat de seed-poll na een herstart deze
-                        # dode offset meteen overslaat (geen mislukte bus-call meer).
+                        # Persist, so the seed poll skips this dead offset after a restart too.
                         await self._persist_bad_offsets()
                         _LOGGER.info(
-                            "UMR200 %s (%s) offset=%d faalt %s -- wordt niet meer "
-                            "gepolld (geen dS485-uitgang op dit offset; blacklist "
-                            "bewaard over herstarts)",
+                            "UMR200 %s (%s) offset=%d fails %s -- no longer "
+                            "polled (no dS485 output at this offset; blacklist "
+                            "kept across restarts)",
                             dsuid[:12], dev.get("name", ""), offset,
-                            "structureel (invalid parameter)" if structural
-                            else f"structureel ({fails}x)",
+                            "structurally (invalid parameter)" if structural
+                            else f"structurally ({fails}x)",
                         )
                     continue
                 self._umr200_offset_fail_counts.pop(seed_key, None)
@@ -2636,20 +2358,16 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 pct = round(max(0, min(255, raw)) / 255 * 100)
                 per_offset[offset] = {"raw": raw, "pct": pct}
 
-                # SEED-DIAG (beta40, René 28 aug 2026): once per session, dump the
-                # startup seed trio for this UMR200 output so the "wrong initial
-                # value after restart" is diagnosable at INFO (no debug needed).
-                # A group-8+64 Woningventilatie output surfaces as BOTH a Joker
-                # control switch (is_on = getState.isOn seed) AND a ventilation
-                # status sensor (running = getOutputValue > threshold). If those
-                # two disagree at boot, that IS the wrong initial value. Log both.
+                # SEED-DIAG: once per session, log the startup seed values for this UMR200
+                # output at INFO. A group-8+64 output is both a Joker switch (getState.isOn seed)
+                # and a ventilation status sensor (getOutputValue > threshold); log both.
                 if seed_key not in self._umr200_seed_logged:
                     self._umr200_seed_logged.add(seed_key)
                     running = pct > VENTILATION_ON_THRESHOLD_PCT
                     _LOGGER.info(
                         "UMR200 SEED-DIAG %s (%s | zone '%s') offset=%d: "
-                        "getOutputValue raw=%d pct=%d%% -> ventilatiestatus running=%s "
-                        "(drempel %d%%); joker-switch on_state=%s; groups=%s",
+                        "getOutputValue raw=%d pct=%d%% -> ventilation status running=%s "
+                        "(threshold %d%%); joker switch on_state=%s; groups=%s",
                         dsuid, dev.get("name", ""), dev.get("zone_name", ""), offset,
                         raw, pct, running, VENTILATION_ON_THRESHOLD_PCT,
                         self.get_device_on_state(dsuid), dev.get("groups", []),
@@ -2658,47 +2376,45 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 self._ventilation_outputs[dsuid] = per_offset
 
     async def async_load_bad_offsets(self) -> None:
-        """Laad de persistente UMR200 dode-offset-blacklist vóór de eerste poll.
+        """Load the persisted UMR200 dead-offset blacklist before the first poll.
 
-        Idempotent: draait eenmalig. Faalt het laden (eerste keer, geen bestand),
-        dan start de blacklist leeg en leert hij zich opnieuw op — geen fout.
+        Idempotent: runs once. If loading fails (first run, no file) the blacklist
+        starts empty and is relearned; not an error.
         """
         if self._bad_offsets_loaded:
             return
         self._bad_offsets_loaded = True
         try:
             data = await self._umr200_bad_offsets_store.async_load()
-        except Exception as err:  # noqa: BLE001 - opslag mag nooit setup breken
-            # Een leeg/ontbrekend bestand geeft GEEN exception (async_load geeft
-            # dan None); komen we hier, dan is de opslag echt stuk. Zichtbaar
-            # melden, want dan valt de fix stil terug op per-sessie leren.
+        except Exception as err:  # noqa: BLE001 - storage must never break setup
+            # An empty/missing file raises NO exception (async_load returns None), so the
+            # store is really broken here; report it, the blacklist then is per session.
             _LOGGER.warning(
-                "UMR200 bad-offset-opslag kon niet geladen worden (%s); de "
-                "blacklist start leeg en wordt per sessie opnieuw geleerd", err,
+                "UMR200 bad-offset store could not be loaded (%s); the "
+                "blacklist starts empty and is relearned per session", err,
             )
             return
         if data and isinstance(data.get("bad_offsets"), list):
             self._umr200_bad_offsets.update(str(k) for k in data["bad_offsets"])
             if self._umr200_bad_offsets:
                 _LOGGER.debug(
-                    "UMR200 bad-offset-blacklist geladen uit opslag: %d offset(s) "
-                    "worden bij de seed-poll overgeslagen",
+                    "UMR200 bad-offset blacklist loaded from store: %d offset(s) "
+                    "skipped in the seed poll",
                     len(self._umr200_bad_offsets),
                 )
 
     async def _persist_bad_offsets(self) -> None:
-        """Bewaar de huidige UMR200 dode-offset-blacklist over herstarts heen."""
+        """Persist the current UMR200 dead-offset blacklist across restarts."""
         try:
             await self._umr200_bad_offsets_store.async_save(
                 {"bad_offsets": sorted(self._umr200_bad_offsets)}
             )
-        except Exception as err:  # noqa: BLE001 - opslag mag nooit de poll breken
-            # Persistentie is juist het doel: lukt opslaan niet, dan werkt de
-            # blokkering alleen deze sessie. Zichtbaar melden i.p.v. verstoppen.
+        except Exception as err:  # noqa: BLE001 - storage must never break the poll
+            # If saving fails the block only applies to this session; report it.
             _LOGGER.warning(
-                "UMR200 bad-offset-blacklist kon niet bewaard worden (%s); de "
-                "blokkering geldt alleen deze sessie en moet na herstart opnieuw "
-                "geleerd worden", err,
+                "UMR200 bad-offset blacklist could not be saved (%s); the "
+                "block applies to this session only and is relearned after a "
+                "restart", err,
             )
 
     def get_ventilation_output(self, dsuid: str, offset: int) -> dict | None:
@@ -2706,33 +2422,29 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         return self._ventilation_outputs.get(dsuid, {}).get(offset)
 
     def schedule_home_vent_refresh(self) -> None:
-        """Plan een gerichte herlezing van de woningventilatie (groep 64) in.
+        """Schedule a targeted re-read of home ventilation (group 64).
 
-        Gebruikt na een UDA-knopdruk in HA (René, 21 okt 2026, punt 3): op
-        installaties waar een User Defined Action geen callScene-event teruggeeft
-        zag je anders geen herlezing na het indrukken van bv. "Ventilatie 1". Veilig
-        voor niet-ventilatie-installaties: ``_refresh_vent_group`` stopt meteen als er
-        geen groep-64-unit is.
+        Used after a UDA button press in HA: on installations where a User Defined
+        Action emits no callScene event there would otherwise be no re-read. Safe for
+        installations without ventilation: ``_refresh_vent_group`` returns at once when
+        there are no group-64 units.
         """
         self.hass.async_create_task(
             self._refresh_vent_group(GROUP_HOME_VENTILATION, VENT_EVENT_REFRESH_DELAY)
         )
 
     async def _refresh_ventilation_zone(self, zone_id: int, delay: float) -> None:
-        """Event-gedreven gerichte read van de UMR200-uitgangen in één zone.
+        """Event-driven targeted read of the UMR200 outputs in one zone.
 
-        Aangestuurd door een callScene op GROUP_VENTILATION/GROUP_HOME_VENTILATION
-        (René, 21 okt 2026). We wachten ``delay`` seconden zodat de dSS de scène
-        heeft uitgevoerd en lezen dan per UMR200 in deze zone:
-          * getState.isOn -> de Joker-controleschakelaar (switch), en
-          * getOutputValue per offset -> het ventilatieniveau + de status-sensor
-            (running = pct > VENTILATION_ON_THRESHOLD_PCT).
-        Alleen de units in ``zone_id`` worden gelezen (1-2 reads per unit), dus dit
-        belast de ds485-bus minimaal. Dode offsets (``_umr200_bad_offsets``) worden
-        overgeslagen; het ~1×/min vangnet (fetch_joker_actuator_states +
-        fetch_ventilation_outputs) blijft de terugval voor gemiste events.
+        Triggered by a callScene on GROUP_VENTILATION/GROUP_HOME_VENTILATION. Waits
+        ``delay`` seconds so the dSS has run the scene, then reads per UMR200 in this
+        zone the relay output (level + status sensor, running = pct >
+        VENTILATION_ON_THRESHOLD_PCT) and derives the switch from it. Only units in
+        ``zone_id`` are read (1-2 reads per unit); dead offsets are skipped. The
+        safety net (fetch_joker_actuator_states + fetch_ventilation_outputs) remains
+        the fallback for missed events.
         """
-        # Dedupe een burst events op dezelfde zone: één refresh tegelijk per zone.
+        # Dedupe a burst of events on the same zone: one refresh per zone at a time.
         if zone_id in self._vent_refresh_zones:
             return
         self._vent_refresh_zones.add(zone_id)
@@ -2749,28 +2461,24 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
             changed = await self._read_vent_units(devs)
             _LOGGER.debug(
-                "Vent-event refresh zone=%d: %d UMR200-unit(s) herlezen (changed=%s)",
+                "Vent-event refresh zone=%d: %d UMR200 unit(s) re-read (changed=%s)",
                 zone_id, len(devs), changed,
             )
             if changed:
                 self.async_update_listeners()
-        except Exception as err:  # noqa: BLE001 - defensief, achtergrondtaak
-            _LOGGER.debug("Vent-event refresh zone=%d faalde: %s", zone_id, err)
+        except Exception as err:  # noqa: BLE001 - defensive, background task
+            _LOGGER.debug("Vent-event refresh zone=%d failed: %s", zone_id, err)
         finally:
             self._vent_refresh_zones.discard(zone_id)
 
     async def _refresh_vent_group(self, group: int, delay: float) -> None:
-        """Event-gedreven gerichte read van alle UMR200-uitgangen in één groep.
+        """Event-driven targeted read of all UMR200 outputs in one group.
 
-        Voor appartement-brede ventilatiescènes (GROUP_HOME_VENTILATION = 64, de
-        "woningventilatie") die als appartement-event binnenkomen (zone 0) en dus
-        NIET door ``_refresh_ventilation_zone`` worden opgepakt — het gat dat René
-        meldde (21 okt 2026): een callScene op groep 64 kwam alleen als aanwezigheid
-        binnen, de Overloop-units werden niet herlezen. We lezen per UMR200 in de
-        groep de relais-output en leiden switch + niveau + status daaruit af
-        (dezelfde output-first-logica als het zone-pad). Wordt ook gebruikt na een
-        UDA-knopdruk in HA (punt 3) voor installaties waar de UDA geen event geeft;
-        is er geen groep-64-unit, dan stopt dit meteen (geen onnodige bus-reads).
+        For apartment-wide ventilation scenes (GROUP_HOME_VENTILATION = 64) that arrive
+        as an apartment event (zone 0) and are therefore not handled by
+        ``_refresh_ventilation_zone``. Same output-first logic as the zone path. Also
+        used after a UDA button press in HA; returns at once when there is no group-64
+        unit.
         """
         if group in self._vent_refresh_groups:
             return
@@ -2788,69 +2496,62 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
             changed = await self._read_vent_units(devs)
             _LOGGER.debug(
-                "Vent-event refresh group=%d: %d UMR200-unit(s) herlezen (changed=%s)",
+                "Vent-event refresh group=%d: %d UMR200 unit(s) re-read (changed=%s)",
                 group, len(devs), changed,
             )
             if changed:
                 self.async_update_listeners()
-        except Exception as err:  # noqa: BLE001 - defensief, achtergrondtaak
-            _LOGGER.debug("Vent-event refresh group=%d faalde: %s", group, err)
+        except Exception as err:  # noqa: BLE001 - defensive, background task
+            _LOGGER.debug("Vent-event refresh group=%d failed: %s", group, err)
         finally:
             self._vent_refresh_groups.discard(group)
 
     async def _read_vent_units(self, devs: list[dict]) -> bool:
-        """Lees per UMR200 de relais-output en leid switch + niveau + status af.
+        """Read each UMR200's relay output and derive switch + level + status.
 
-        Output-first (René, 21 okt 2026, beta14): de on-stand komt uit
-        getOutputValue(offset 0), NIET uit getState.isOn. getState geeft voor élk
-        niveau >0 'true' en meldt voor de bekende UMR200-uitgang ten onrechte
-        isOn=true op het rustniveau, waardoor een Midden-stand (alleen relais 1 aan)
-        als Boost (beide aan) werd gelezen. De output is de betrouwbare bron en
-        bespaart bovendien een bus-read. Alleen als offset 0 niet leesbaar is valt
-        dit terug op getState. Retourneert True als er iets veranderde.
+        Output-first: the on state comes from getOutputValue(offset 0), not from
+        getState.isOn, which is 'true' for any level > 0 (a rest level would read as
+        on). Falls back to getState only when offset 0 is unreadable. Returns True if
+        anything changed.
         """
-        # Twee fasen (René, 22 okt 2026, optioneel detail). Een groep-64-herlezing
-        # leest de twee Overloop-units ~3,6 s uit elkaar. Muteerden we per unit
-        # meteen, dan kon een GELIJKTIJDIGE listener-update (binary-poll elke 5 s,
-        # of een event) in dat venster een tussenstand oppikken (bv. Boost ->
-        # Niveau 2 -> Niveau 1 in René's template). We lezen daarom EERST alle
-        # units (de enige awaits), en passen daarna alle mutaties in één keer toe
-        # zonder await ertussen -> atomair voor HA, geen tussenstand zichtbaar.
-        # Fase 1: alle reads.
+        # Two phases: read all units first (the only awaits), then apply all
+        # mutations at once without an await in between, so a concurrent listener update
+        # never sees an intermediate state.
+        # Phase 1: all reads.
         reads: list[tuple[str, dict, bool | None]] = []
         for dev in devs:
             dsuid = dev["dsuid"]
 
-            # Niveau + status: getOutputValue per offset (de directe relais-read).
+            # Level + status: getOutputValue per offset (the direct relay read).
             per_offset: dict[int, dict] = {}
             for offset in VENTILATION_OUTPUT_OFFSETS:
                 if f"{dsuid}:{offset}" in self._umr200_bad_offsets:
                     continue
                 try:
                     raw = int(await self.api.get_device_output_value(dsuid, offset) or 0)
-                except Exception as err:  # noqa: BLE001 - per-offset, nooit fataal
+                except Exception as err:  # noqa: BLE001 - per offset, never fatal
                     _LOGGER.debug(
-                        "Vent-event getOutputValue faalde %s offset=%d: %s",
+                        "Vent-event getOutputValue failed %s offset=%d: %s",
                         dsuid[:12], offset, err,
                     )
                     continue
                 pct = round(max(0, min(255, raw)) / 255 * 100)
                 per_offset[offset] = {"raw": raw, "pct": pct}
 
-            # Switch-fallback: alleen als offset 0 ontbreekt -> getState (ook een read,
-            # dus in fase 1). Output-first blijft de bron zodra offset 0 er wel is.
+            # Switch fallback: only when offset 0 is missing -> getState (also a read,
+            # so in phase 1). Output-first stays the source once offset 0 is available.
             fallback_on: bool | None = None
             if per_offset.get(0) is None:
                 try:
                     fallback_on = await self.api.get_device_state(dsuid)
-                except Exception as err:  # noqa: BLE001 - per-unit, nooit fataal
+                except Exception as err:  # noqa: BLE001 - per unit, never fatal
                     _LOGGER.debug(
-                        "Vent-event getState faalde %s (%s): %s",
+                        "Vent-event getState failed %s (%s): %s",
                         dsuid[:12], dev.get("name", ""), err,
                     )
             reads.append((dsuid, per_offset, fallback_on))
 
-        # Fase 2: alle mutaties in één keer, GEEN await ertussen -> atomair.
+        # Phase 2: all mutations at once, NO await in between -> atomic.
         changed = False
         for dsuid, per_offset, fallback_on in reads:
             if per_offset:
@@ -2859,8 +2560,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     changed = True
                 self._ventilation_outputs.setdefault(dsuid, {}).update(per_offset)
 
-            # Switch: leid de on-stand af uit de relais-output (offset 0), niet uit
-            # getState.isOn (zie docstring). Alleen als offset 0 ontbreekt -> getState.
+            # Switch: derive the on state from the relay output (offset 0), not from
+            # getState.isOn (see docstring). Only when offset 0 is missing -> getState.
             primary = per_offset.get(0)
             if primary is not None:
                 new_on = not _vent_output_is_off(primary["raw"])
@@ -2909,7 +2610,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
         interval = self._binary_poll_interval
         _LOGGER.info("Binary poll loop STARTED (interval=%ds)", interval)
         poll_count = 0
-        # Log-cadans schaalt mee met het interval: ~elke 5 min een levensteken.
+        # Log cadence scales with the interval: a sign of life about every 5 min.
         log_every = max(1, 300 // interval)
         while True:
             try:
@@ -3027,15 +2728,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     "Apartment event %s: group=%d scene=%d (presence=%s, alarms=%s)",
                     name, group, scene, self._apartment_presence, self._apartment_alarms,
                 )
-                # Woningventilatie (René, 21 okt 2026, punt 2). Een callScene op de
-                # appartement-ventilatiegroep (GROUP_HOME_VENTILATION = 64) komt binnen
-                # als appartement-event (zone 0) en werd tot nu toe alleen als
-                # aanwezigheid verwerkt -> de Overloop-units werden niet herlezen en de
-                # stand in HA veranderde niet. Start nu dezelfde gerichte read voor alle
-                # UMR200's in groep 64. Komt het event mét groep 64 binnen, dan triggert
-                # dat exact; geeft het event geen groep (0) mee, dan herlezen we groep 64
-                # bij elke appartement-callScene — dat zijn maar twee reads (advies René),
-                # en _refresh_vent_group stopt zelf als er geen groep-64-unit is.
+                # Home ventilation: a callScene on GROUP_HOME_VENTILATION (64) arrives as an
+                # apartment event (zone 0). Start the targeted read for all group-64 UMR200s;
+                # if the event carries no group (0), re-read group 64 on every apartment
+                # callScene (only two reads; _refresh_vent_group returns when there is no unit).
                 if name == "callScene" and group in (0, GROUP_HOME_VENTILATION):
                     self.hass.async_create_task(
                         self._refresh_vent_group(
@@ -3051,30 +2747,24 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 self.clear_zone_set_value(zone_id, group)
                 if name == "callScene":
                     is_on = self.zone_on_after_scene(zone_id, group, scene)
-                else:  # undoScene = terug naar vorige stand -> behandel als aan
+                else:  # undoScene = back to previous state -> treat as on
                     is_on = True
                 self.set_zone_state(zone_id, group, scene=scene, is_on=is_on)
 
                 # Update individual device states for Joker group scenes.
-                # Alleen ACTOREN (outputMode>0): een scene stuurt de relais-output.
-                # Pure ingang-sensoren volgen hun eigen binary-input, niet de scene.
+                # Only ACTUATORS (outputMode>0): a scene drives the relay output. Pure input
+                # sensors follow their own binary input.
                 if group == GROUP_JOKER:
                     for dev in self.get_joker_actuators_in_zone(zone_id):
                         self.set_device_on_state(dev["dsuid"], is_on)
-                        # Waarborg 2 (René, 20 okt 2026): een scene wijzigde de fysieke
-                        # stand, dus forceer dat de volgende vangnet-cyclus deze actor
-                        # écht leest i.p.v. op een lopende overslagreeks te vertrouwen.
+                        # A scene changed the physical state: force a real read in the next
+                        # safety-net cycle instead of relying on a running skip streak.
                         self._joker_skip_count[dev["dsuid"]] = MAX_JOKER_SKIP_CYCLES
 
-                # Ventilatie (René, 21 okt 2026): een callScene op de
-                # ventilatiegroep is de directe aanleiding voor een gerichte read
-                # van de UMR200-uitgangen in deze zone. Zonder dit wachtte de
-                # switch/het niveau tot max. één vangnet-cyclus (bij half-rate tot
-                # ~12 min, door René gemeten). We lezen een paar seconden NA het
-                # event (dSS moet de scène eerst uitvoeren) en werken switch +
-                # niveau meteen bij. undoScene valt hier ook onder: ook dan wijzigt
-                # de fysieke stand. Een wijziging zónder group-10-event (bv. de
-                # woningventilatie die geen event afvuurt) blijft op het vangnet.
+                # Ventilation: a callScene on the ventilation group triggers a targeted read
+                # of the UMR200 outputs in this zone a few seconds later (the dSS runs the
+                # scene first), including undoScene. Changes without an event stay on the
+                # safety net.
                 if group in (GROUP_VENTILATION, GROUP_HOME_VENTILATION):
                     self.hass.async_create_task(
                         self._refresh_ventilation_zone(
@@ -3123,10 +2813,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         elif name == "deviceBinaryInputEvent":
             # dSS fires this the instant a device binary input (motion, presence,
-            # contact, smoke on a Joker) toggles — long before the 5s vangnet-poll
-            # (_binary_poll_loop) would catch it. Without subscribing, a
-            # motion->scene automation waits up to one poll cycle just to SEE the
-            # motion, on top of the callScene round-trip (René, 5 sep 2026).
+            # contact, smoke on a Joker) toggles, long before the binary safety-net poll
+            # (_binary_poll_loop) would catch it (#39).
             dsuid = props.get("dsuid", "") or props.get("dsid", "")
             # dSS uses inputState 1=active/2 (or "true")=inactive; be liberal.
             raw_state = props.get("inputState", props.get("state", ""))
@@ -3149,7 +2837,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     self.async_update_listeners()
                 else:
                     _LOGGER.debug(
-                        "deviceBinaryInputEvent UNMATCHED dsuid=%s (poll vangnet blijft)",
+                        "deviceBinaryInputEvent UNMATCHED dsuid=%s (poll safety net remains)",
                         dsuid[:16],
                     )
 
@@ -3187,33 +2875,30 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             state_name = props.get("statename", "")
             state_value = props.get("state", "")
 
-            # René (26 okt 2026): zone.N.light-status doorzetten naar _zone_states.
-            # Bij een globale "alles uit" krijgt zone 0 alleen een appartement-scene
-            # (die tak eindigt met return), maar elke kamer stuurt wél
-            # zone.N.light=inactive. Die status landde voorheen alleen in
-            # _user_states; de lampentiteit leest echter uit _zone_states, dus bleef
-            # de lamp in HA op AAN staan. Geen return: de bestaande
-            # user-state-afhandeling hieronder blijft ook draaien.
+            # Forward zone.N.light to _zone_states: on a global "all off" zone 0 only gets
+            # an apartment scene (that branch returns), but every room sends
+            # zone.N.light=inactive and the light entity reads _zone_states. No return: the
+            # user-state handling below still runs.
             m = _ZONE_LIGHT_STATE.match(state_name or "")
             if m:
                 zl_zone = int(m.group(1))
                 zl_str = str(state_value).lower()
                 if zl_str in ("inactive", "2"):
-                    # zelfde pad als callScene scene 0: wis ook de area-tracking
+                    # same path as callScene scene 0: also clear area tracking
                     self.zone_on_after_scene(zl_zone, GROUP_LIGHT, SCENE_OFF)
                     self.set_zone_state(
                         zl_zone, GROUP_LIGHT, scene=SCENE_OFF, is_on=False
                     )
                     _LOGGER.debug(
-                        "zone.%d.light=inactive: zone %d licht UIT", zl_zone, zl_zone
+                        "zone.%d.light=inactive: zone %d light OFF", zl_zone, zl_zone
                     )
                     self.async_update_listeners()
                 elif zl_str in ("active", "1"):
-                    # scène niet overschrijven; die komt via de callScene van de zone
+                    # do not overwrite the scene; that comes via the zone's callScene
                     self.clear_zone_set_value(zl_zone, GROUP_LIGHT)
                     self.set_zone_state(zl_zone, GROUP_LIGHT, is_on=True)
                     _LOGGER.debug(
-                        "zone.%d.light=active: zone %d licht AAN", zl_zone, zl_zone
+                        "zone.%d.light=active: zone %d light ON", zl_zone, zl_zone
                     )
                     self.async_update_listeners()
 
@@ -3255,7 +2940,6 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 self.async_update_listeners()
             elif state_name and state_name in self._user_states:
                 # User Defined / apartment-wide state change (named state, no dsuid)
-                new_val = state_value
                 # dSS sometimes reports numeric value as string; normalize binary states
                 state_str = state_value.lower() if isinstance(state_value, str) else state_value
                 value_norm = state_str
@@ -3288,8 +2972,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                             break
                 if matched_dsuid:
                     is_active = state_value.lower() in ("active", "true", "1", "open")
-                    # Binaire-ingang-event → INPUT-slot (leest de binary_sensor), los van
-                    # de relais-output van dezelfde actor.
+                    # Binary input event -> INPUT slot (read by binary_sensor), separate from the
+                    # relay output of the same actuator.
                     self.set_device_input_state(matched_dsuid, is_active)
                     _LOGGER.debug(
                         "State change MATCHED: dsuid=%s matched=%s state=%s value=%s",
@@ -3307,29 +2991,19 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
     # =====================================================================
 
     async def _timed(self, stage: str, coro):
-        """Diagnostisch (René, 20 okt 2026, voorstel 1): tim één cyclus-stap en
-        log de duur op DEBUG. De samenvattende INFO-regel toont de totale cyclus
-        en het vangnet-segment; deze per-stap-regels maken binnen die cyclus
-        zichtbaar WELKE stap (jokers / ventilatie / device_sensors / circuits /
-        klimaat / dss_states / ...) de tijd opslokt, zodat de +25 s niet langer
-        geschat hoeft te worden. Puur meten — geen gedragsverandering."""
+        """Time one poll-cycle stage and log its duration at DEBUG (diagnostics only)."""
         t0 = _time.monotonic()
         try:
             return await coro
         finally:
-            _LOGGER.debug("Cyclus-stap %s: %.1f s", stage, _time.monotonic() - t0)
+            _LOGGER.debug("Cycle stage %s: %.1f s", stage, _time.monotonic() - t0)
 
     async def _async_update_data(self) -> dict:
         """Periodic poll for consumption + temperature + sensors."""
         try:
-            # René (20 okt 2026): meet de volledige cyclus hard, zodat de duur niet
-            # uit externe log-timestamps geschat hoeft te worden. De "volledige"
-            # cyclus die René op ~85-95 s meet, is de vangnet-cyclus: de lichte
-            # tussenpolls duren ~0,2 s, maar de getState/getOutputValue-reads over
-            # de seriële ds485-bus (joker + ventilatie) domineren. Daarom timen we
-            # het vangnet-segment apart en tellen we de bus-fouten (HTTP 500 /
-            # socket) van deze cyclus, zodat te zien is of die met de duur
-            # correleren. Puur diagnostisch — geen gedragsverandering.
+            # Diagnostics: time the full cycle and the safety-net segment (serial ds485
+            # reads for joker + ventilation dominate) separately, and count this cycle's bus
+            # errors (HTTP 500 / socket).
             _cycle_t0 = _time.monotonic()
             self._bus_errors_this_cycle = 0
             _vangnet_secs = None
@@ -3358,9 +3032,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
             # PRO: fetch the apartment-wide getSensorValues BEFORE mapping device
             # sensors, so fetch_device_sensors maps THIS cycle's fresh data exactly
-            # once (and can fall back to the per-zone vangnet if this fetch failed).
-            # The response is reused below for the outdoor/sun read — still one
-            # apartment-wide call per cycle (René, 26 aug 2026).
+            # once (and can fall back to the per-zone loop if this fetch failed).
+            # The response is reused below for the outdoor/sun read: still one
+            # apartment-wide call per cycle.
             if self.pro_enabled:
                 sensor_data = await self._timed("sensor_data", self.fetch_sensor_data())
 
@@ -3373,21 +3047,13 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             # Events don't fire reliably on restart or external scene changes.
             await self._timed("apartment_state", self.fetch_apartment_state())
 
-            # Joker-ACTOR output-stand LIVE herbevestigen (getState.isOn). callScene-
-            # events houden de switch tussendoor live; deze refresh is het vangnet
-            # voor gemiste events en vervangt de vroegere (onbetrouwbare) stale-cache-
-            # uitlezing in de 5s binary-poll (René, SW-KL200, 22 aug 2026). Kost tot
-            # ~2×N calls/cyclus (getState + getOutputValue per actor), dus draait als
-            # vangnet op ~1×/min i.p.v. elke hoofdcyclus (René, 26 aug 2026).
+            # Re-confirm the Joker actuator output state live (getState.isOn). callScene
+            # events keep the switch live; this refresh is the safety net for missed events.
+            # Costs up to ~2xN calls (getState + getOutputValue per actuator), so it runs on
+            # the safety-net interval instead of every main cycle.
             poll_now = _time.time()
-            # Halve-poll-marge op de vangnet-drempel (René, 22 okt 2026, punt 1).
-            # De kale drempel (>= interval) vuurt pas op de EERSTE hoofdcyclus NA
-            # 600 s, zodat het werkelijke moment tot een volledige cyclus later
-            # drift (René mat 9,5-15,3 min i.p.v. ~10). Trek een halve hoofdpoll af
-            # zodat de vangnet-ronde rond de 600 s centreert i.p.v. er altijd boven
-            # te blijven. Veilig t.o.v. de vervallen 19-okt-drempel: die bias kwam
-            # van een KLEINE basis (60 s), hier is de basis 600 s, dus 585 s blijft
-            # ruim groter dan één (seriële) hoofdcyclus en vuurt niet elke ronde.
+            # Subtract half a main poll from the threshold, so the safety-net round centres
+            # on the interval instead of always firing one full cycle later.
             _half_poll = (
                 self.update_interval.total_seconds() / 2
                 if self.update_interval else 0
@@ -3398,14 +3064,13 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 and poll_now - self._last_joker_confirm >= _confirm_due
             ):
                 self._last_joker_confirm = poll_now
-                # Nieuw vangnet-blok: de jokerstap vult _vent_offset0_fresh opnieuw,
-                # dus eerst legen (René, 20 okt 2026).
+                # New safety-net block: the joker step refills _vent_offset0_fresh, so clear it.
                 self._vent_offset0_fresh.clear()
                 _vangnet_t0 = _time.monotonic()
                 await self._timed("jokers", self.fetch_joker_actuator_states())
-                # SW-UMR200 ventilation output levels ride the same vangnet cadence
-                # (2 getOutputValue calls per UMR200 per minute — negligible load).
-                await self._timed("ventilatie", self.fetch_ventilation_outputs())
+                # SW-UMR200 ventilation output levels ride the same safety-net cadence
+                # (2 getOutputValue calls per UMR200 per round).
+                await self._timed("ventilation", self.fetch_ventilation_outputs())
                 _vangnet_secs = _time.monotonic() - _vangnet_t0
 
             # dSS /usr/states backup-poll (events keep these live in between).
@@ -3427,20 +3092,17 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             # Pro features: extra data. getTemperatureControlValues is already
             # fetched above (skip_temp_prefetch), and getSensorValues was fetched
             # once earlier this cycle (sensor_data) and is reused for the
-            # outdoor/sun read — no duplicate apartment-wide dSS calls per cycle
-            # (René, 25 + 26 aug 2026).
+            # outdoor/sun read: no duplicate apartment-wide dSS calls per cycle.
             if self.pro_enabled:
-                # De per-zone climate-status-poll (getTemperatureControlStatus per
-                # zone, ~N calls) is ook alleen vangnet — stateChange-events houden
-                # de setpoints/mode tussendoor live. Draai 'm op dezelfde ~1×/min
-                # vangnet-cadans i.p.v. elke hoofdcyclus (René, 26 aug 2026). De
-                # getTemperatureControlValues-prefetch is al deze cyclus gedaan, dus
-                # blijft skip_temp_prefetch=True.
+                # The per-zone climate status poll (getTemperatureControlStatus, ~N calls) is
+                # also only a safety net (stateChange events keep setpoints/mode live), so it
+                # runs on the safety-net interval. The temperature prefetch already ran this
+                # cycle, so skip_temp_prefetch=True.
                 climate_now = _time.time()
                 if climate_now - self._last_climate_poll >= self._climate_confirm_interval:
                     self._last_climate_poll = climate_now
                     await self._timed(
-                        "klimaat", self.fetch_climate_data(skip_temp_prefetch=True)
+                        "climate", self.fetch_climate_data(skip_temp_prefetch=True)
                     )
                 await self._timed(
                     "outdoor", self.fetch_outdoor_weather(data=sensor_data)
@@ -3454,13 +3116,11 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 raise UpdateFailed(f"Re-auth failed: {err}") from err
 
         except DigitalStromApiError as err:
-            # René (19 okt 2026): log de onderliggende fout + stack één keer per
-            # fail-episode (zolang de vorige poll nog lukte). Zo is te zien WAT er
-            # misging bij die ene mislukte eerste refresh (success: False), zonder
-            # het log vol te schrijven zolang de storing aanhoudt.
+            # Log the underlying error + stack once per failure episode (while the
+            # previous poll still succeeded), without flooding the log.
             if self.last_update_success:
                 _LOGGER.warning(
-                    "dSS-poll mislukt (eerste keer deze episode): %s", err, exc_info=True
+                    "dSS poll failed (first time this episode): %s", err, exc_info=True
                 )
             raise UpdateFailed(f"Poll failed: {err}") from err
 
@@ -3481,22 +3141,18 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             self._license_last_check = now
             self.hass.async_create_task(self._recheck_license())
 
-        # René (20 okt 2026): één samenvattende duur-regel per cyclus. Zo is de
-        # ~85-95 s hard terug te zien en toe te wijzen: liep het vangnet-segment
-        # (de ds485-bus-reads) deze cyclus, dan staat zijn duur erbij — meestal
-        # is dat vrijwel de hele cyclustijd. Een lichte tussencyclus zonder
-        # vangnet hoort rond ~0,2 s te blijven. bus-fouten = aantal HTTP 500 /
-        # socket-fouten op getOutputValue deze cyclus (transient, op DEBUG).
+        # One summary duration line per cycle, with the safety-net segment (ds485
+        # reads) when it ran. Bus errors = HTTP 500 / socket errors on getOutputValue.
         _cycle_secs = _time.monotonic() - _cycle_t0
         if _vangnet_secs is not None:
             _LOGGER.info(
-                "Poll-cyclus klaar in %.1f s (vangnet ds485-reads %.1f s, "
-                "%d bus-fout(en) deze cyclus)",
+                "Poll cycle done in %.1f s (safety-net ds485 reads %.1f s, "
+                "%d bus error(s) this cycle)",
                 _cycle_secs, _vangnet_secs, self._bus_errors_this_cycle,
             )
         else:
             _LOGGER.debug(
-                "Poll-cyclus (licht, zonder vangnet) klaar in %.1f s", _cycle_secs
+                "Poll cycle (light, no safety net) done in %.1f s", _cycle_secs
             )
 
         return {
@@ -3531,13 +3187,9 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
     async def _integration_version(self) -> str:
         """Version of THIS integration, read from its manifest.
 
-        The manifest is what HACS installs and updates, so it is the only
-        thing that is guaranteed to match what the user is actually running.
-        A hand-maintained constant drifts: between August and October 2026
-        every installation reported 4.1.9 while 4.2.0 - 4.2.2 were already
-        in the field, which made the fleet overview useless. The constant is
-        kept only as a fallback for the (unlikely) case that the integration
-        cannot be looked up.
+        The manifest is what HACS installs and updates, so it matches what the user
+        runs; a hand-maintained constant drifts. The constant is only a fallback for
+        when the integration cannot be looked up.
         """
         if self._version_cache:
             return self._version_cache
@@ -3549,9 +3201,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             if integration.version:
                 version = str(integration.version)
         except Exception as err:  # pragma: no cover - defensive
-            # Eén keer per draaiende integratie (het antwoord wordt gecachet), en
-            # met niveau warning: een meting die mislukt moet dat zeggen, anders
-            # staat er straks weer stilletjes een verkeerde versie in de vloot.
+            # Once per running integration (the answer is cached), at warning level:
+            # a failed lookup must say so instead of silently reporting a wrong version.
             _LOGGER.warning(
                 "Could not read version from manifest (%s); reporting fallback %s",
                 err, INTEGRATION_VERSION,

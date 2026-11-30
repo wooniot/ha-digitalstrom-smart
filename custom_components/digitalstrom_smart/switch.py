@@ -41,7 +41,7 @@ async def async_setup_entry(
 
         # Create individual switch per Joker ACTUATOR in this zone
         # (sensors like contacts and smoke detectors go to binary_sensor)
-        # SW-KL/joker-actor-switches (incl. UMR200-ventilatiesturing) = Pro-only (advies René)
+        # SW-KL/joker actuator switches (incl. UMR200 ventilation control) are Pro-only.
         joker_devices = coordinator.get_joker_actuators_in_zone(zone_id) if coordinator.pro_enabled else []
         for dev in joker_devices:
             entities.append(
@@ -72,7 +72,7 @@ async def async_setup_entry(
     # scene, and turning it off switches the zone light off. To keep Apple Home tidy
     # only scenes with a NAME given in the dS Configurator get a switch (e.g.
     # "Gezellig", "Avond"); generic presets and off/area-off scenes do not, the zone
-    # light entity covers on/off/dim (Marijn, 23 nov 2026: "geen stortvloed aan knoppen").
+    # light entity covers on/off/dim.
     if coordinator.pro_enabled:
         for zone_id, zone_info in coordinator.zones.items():
             if enabled_zones and zone_id not in enabled_zones:
@@ -98,8 +98,8 @@ async def async_setup_entry(
     # Only the "custom-states" category is actually writable via
     # /json/state/set. The combined-, triggered-, window- and sensor-state
     # categories are COMPUTED (derived) by the dSS and are read-only: a write
-    # attempt returns HTTP 500 "Not allowed or not existing system state name"
-    # (René, 20 aug 2026). Those categories are already exposed as read-only
+    # attempt returns HTTP 500 "Not allowed or not existing system state name".
+    # Those categories are already exposed as read-only
     # binary_sensors (see binary_sensor.py), so we simply don't offer a switch
     # for them here.
     if coordinator.pro_enabled:

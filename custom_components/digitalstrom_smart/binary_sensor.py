@@ -16,7 +16,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER, GROUP_JOKER, GROUP_HEATING, GROUP_VENTILATION, GROUP_COOLING, GROUP_NAMES, CONF_ENABLED_ZONES, APARTMENT_WEATHER_SCENES, WEATHER_TRANSLATION_KEYS, SCENE_RAIN, APARTMENT_ALARM_SCENES, ALARM_BINARY_SENSOR_KEYS, SCENE_FIRE, SCENE_DOOR_BELL, APARTMENT_SYSTEM_STATES, APARTMENT_ENV_STATES, VENTILATION_ON_THRESHOLD_PCT, VENTILATION_OUTPUT_OFFSETS
+from .const import DOMAIN, MANUFACTURER, GROUP_JOKER, GROUP_HEATING, GROUP_VENTILATION, GROUP_COOLING, GROUP_NAMES, CONF_ENABLED_ZONES, WEATHER_TRANSLATION_KEYS, SCENE_RAIN, APARTMENT_ALARM_SCENES, ALARM_BINARY_SENSOR_KEYS, SCENE_FIRE, SCENE_DOOR_BELL, APARTMENT_SYSTEM_STATES, APARTMENT_ENV_STATES, VENTILATION_ON_THRESHOLD_PCT, VENTILATION_OUTPUT_OFFSETS
 from .coordinator import DigitalStromCoordinator
 from .user_states import user_state_platform
 
@@ -157,26 +157,23 @@ async def async_setup_entry(
             DigitalStromDeviceOutputStatus(coordinator, dsuid, dev)
         )
 
-    # --- PRO: SW-UMR200 ventilation status per output (read-only; Pro-only, advies René) ---
+    # --- PRO: SW-UMR200 ventilation status per output (read-only) ---
     # A UMR200 always has 2 outputs; each may drive a ventilation unit. Status
     # is ON when the output level exceeds 10% (a stationary ~5% rest level reads
-    # as OFF), matching René's threshold. The exact percentage is an attribute
+    # as OFF). The exact percentage is an attribute
     # and also a separate percentage sensor (sensor.py).
     for dev in (coordinator.get_umr200_devices() if coordinator.pro_enabled else []):
         zone_id = dev.get("zone_id")
         if enabled_zones and zone_id not in enabled_zones:
             continue
         for offset in VENTILATION_OUTPUT_OFFSETS:
-            # Offset 0 (de primaire ventilatie-uitgang) wordt ALTIJD aangemaakt, ook
-            # als de seed-poll nog geen waarde had: anders blijft de status-sensor na
-            # een herstart permanent "niet beschikbaar" (René, 21 okt 2026, punt 4).
-            # De tweede uitgang (offset>0) wordt alleen aangemaakt als de dSS er een
-            # niveau voor rapporteerde -- een UMR200 gebruikt vaak maar een uitgang
-            # (René: 'ventilatieniveau uitgang 2 bestaat niet'), geen fantoom-entiteit.
+            # Offset 0 (primary output) is always created, even without a seed value,
+            # so the entity does not stay unavailable after a restart. Offset > 0 only
+            # when the dSS reported a level for it (no phantom entities).
             if offset != 0 and coordinator.get_ventilation_output(dev["dsuid"], offset) is None:
                 _LOGGER.debug(
-                    "UMR200 %s (%s): geen output op offset=%d bij seed-poll — "
-                    "sla ventilatiestatus-entiteit voor deze uitgang over",
+                    "UMR200 %s (%s): no output at offset=%d in seed poll — "
+                    "skipping ventilation status entity for this output",
                     dev["dsuid"][:12], dev.get("name", ""), offset,
                 )
                 continue
@@ -241,7 +238,7 @@ class DigitalStromJokerBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        # Leest de BINAIRE-INGANG-slot (los van de relais-output van dezelfde actor).
+        # Binary-input slot, separate from the relay output of the same actuator.
         state = self.coordinator.get_device_input_state(self._dsuid)
         if state is None:
             return None
@@ -689,7 +686,7 @@ class DigitalStromVentilationStatus(CoordinatorEntity, BinarySensorEntity):
     directly from the relay (getOutputValue, 0..255). The status is ON when the
     level exceeds 10% and OFF at 10% or below, so a stationary ~5% rest level
     reads as OFF — the plain "output > 0 = on" actor logic would wrongly show
-    ON. Threshold and behaviour confirmed with René (27 aug 2026).
+    ON.
 
     device_class RUNNING → HA shows "Running"/"Not running". The exact level is
     exposed as the ``level_percent`` attribute (and as a separate % sensor).

@@ -24,14 +24,7 @@ from .api import DigitalStromApiError
 from .const import (
     DOMAIN,
     MANUFACTURER,
-    GROUP_HEATING,
-    GROUP_COOLING,
     GROUP_TEMP_CONTROL,
-    SCENE_OFF,
-    SCENE_1,
-    SCENE_2,
-    SCENE_3,
-    SCENE_4,
     CONF_ENABLED_ZONES,
 )
 from .coordinator import DigitalStromCoordinator
@@ -99,11 +92,9 @@ class DigitalStromClimate(CoordinatorEntity, ClimateEntity):
     """A Digital Strom zone thermostat with heating and cooling support."""
 
     _attr_has_entity_name = True
-    # HA 2026.11 hernoemde de climate-temperatuur-API naar native_* (de oude
-    # namen stoppen met werken in HA 2027.11). Deze klasse biedt BEIDE aan:
-    # HA >= 2026.11 gebruikt de native_* members (migrate_deprecated_entity_members
-    # kiest native wanneer een klasse beide levert en meldt dan geen deprecation),
-    # oudere releases (hacs.json staat 2024.1+ toe) lezen nog de oude namen.
+    # HA 2026.11 renamed the temperature API to native_* (old names removed in
+    # 2027.11). Both are provided: newer HA uses native_*, older releases
+    # (hacs.json allows 2024.1+) read the old names.
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     # HA deprecation (Core 2024.2+, enforced in a future release): a climate
@@ -155,16 +146,12 @@ class DigitalStromClimate(CoordinatorEntity, ClimateEntity):
                 return temp
         return self.coordinator.get_current_temperature(self._zone_id)
 
-    # Naam die Home Assistant < 2026.11 leest (zie _attr_native_temperature_unit).
+    # Name read by Home Assistant < 2026.11 (see _attr_native_temperature_unit).
     current_temperature = native_current_temperature
 
     @property
     def current_humidity(self) -> float | None:
-        """Relatieve luchtvochtigheid van de zone-thermostaat (bv. FTW06), indien gemeten.
-
-        Verzoek Niels Hogendoorn (30 aug 2026): toon de vochtigheid direct in de
-        climate-entiteit i.p.v. alleen als losse sensor. Valt netjes terug op None
-        als de thermostaat/zone geen vochtigheid rapporteert."""
+        """Relative humidity of the zone thermostat (e.g. FTW06), None if not reported."""
         status = self.coordinator.get_climate_status(self._zone_id)
         if status:
             h = status.get("HumidityValue")
@@ -201,7 +188,7 @@ class DigitalStromClimate(CoordinatorEntity, ClimateEntity):
             return self._pending_temp
         return self.coordinator.get_temperature(self._zone_id)
 
-    # Naam die Home Assistant < 2026.11 leest (zie _attr_native_temperature_unit).
+    # Name read by Home Assistant < 2026.11 (see _attr_native_temperature_unit).
     target_temperature = native_target_temperature
 
     def _safe_int(self, value, default: int = 0) -> int:
@@ -219,14 +206,10 @@ class DigitalStromClimate(CoordinatorEntity, ClimateEntity):
 
     @staticmethod
     def _safe_control_value(value) -> float:
-        """ControlValue veilig naar float (0 bij None/onleesbaar).
+        """ControlValue as float; None/empty/unparsable counts as 0 (IDLE).
 
-        René (22 okt 2026): na een dSS-herstart geeft getClimateStatus soms
-        ``ControlValue: null`` terug. ``status.get("ControlValue", 0)`` gaf dan None
-        (de default geldt alleen bij een ONTBREKENDE sleutel, niet bij een
-        aanwezige None), waarna ``control_value > 0`` een TypeError gooide en
-        hvac_action crashte (climate.py regel 262). None/leeg/onleesbaar telt nu als
-        0 (= IDLE), zodat de kaart blijft werken tot de dSS weer een getal levert.
+        After a dSS restart getClimateStatus can return ``ControlValue: null``;
+        without this hvac_action would raise a TypeError.
         """
         if value is None:
             return 0.0

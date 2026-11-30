@@ -304,7 +304,6 @@ class DigitalStromOptionsFlow(config_entries.OptionsFlow):
             for zone_id, zone_info in coordinator.zones.items():
                 zone_options[str(zone_id)] = f"{zone_info['name']} ({zone_info['device_count']} devices)"
 
-        current_enabled = [str(z) for z in entry.data.get(CONF_ENABLED_ZONES, [])]
         current_invert = entry.options.get(CONF_INVERT_COVER, False)
         current_pro = entry.options.get(CONF_PRO_LICENSE, "")
         current_main = entry.options.get(

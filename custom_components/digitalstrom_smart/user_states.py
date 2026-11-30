@@ -74,9 +74,8 @@ def cleanup_orphaned_apartment_states(
     A state that the dSS used to expose apartment-wide (device "Digital Strom
     Server") but now delivers as a real zone/device sensor leaves its old
     ``ds_{dss_id}_userstate_{name}`` / ``ds_{dss_id}_customstate_{id}`` entity
-    behind as a (restored, unavailable) orphan — e.g. René's
-    ``binary_sensor.digital_strom_server_rm_batterij_wk_0`` next to the active
-    ``binary_sensor.woonkamer_rm_batterij_wk``. Those names are no longer in the
+    behind as a (restored, unavailable) orphan next to the active zone entity.
+    Those names are no longer in the
     live user/custom-state set, so nothing recreates them.
 
     Sweep both platforms for this config entry: drop every userstate/customstate
@@ -84,7 +83,7 @@ def cleanup_orphaned_apartment_states(
     category is only swept when its live set was actually fetched (non-empty), so
     a transient fetch failure can never wipe live entities. Run once per setup,
     after fetch_user_states()/fetch_custom_states() and before the platforms are
-    forwarded. (René, 10 nov 2026)
+    forwarded.
     """
     reg = er.async_get(hass)
     removed = 0
