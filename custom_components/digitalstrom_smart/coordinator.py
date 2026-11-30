@@ -1025,6 +1025,11 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
 
         # Parse binary inputs (1=active, 2=inactive)
         all_states: dict[str, int] = {}
+        # For output devices (output_mode > 0), binaryInputs[0]["state"] can equal 1
+        # for all devices in a zone when any scene fires, even those with output=0.
+        # Store the per-device "on" flag from the same getDevices call so the binary
+        # state can be cross-checked without extra API requests (issue #62).
+        all_device_on: dict[str, bool] = {}
         for dev in devices:
             dsuid = dev.get("dSUID", "")
             if not dsuid:
@@ -1032,9 +1037,10 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             bi = dev.get("binaryInputs", [])
             if bi and "state" in bi[0]:
                 all_states[dsuid] = bi[0]["state"]
+            all_device_on[dsuid] = bool(dev.get("on", False))
             # Cache runtime output info for every device
             self._device_runtime[dsuid] = {
-                "on": bool(dev.get("on", False)),
+                "on": all_device_on[dsuid],
                 "is_present": bool(dev.get("isPresent", True)),
                 "is_valid": bool(dev.get("isValid", True)),
                 "output_mode": int(dev.get("outputMode", 0) or 0),
@@ -1068,6 +1074,19 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 continue
             # dSS binary input: 1=active, 2=inactive -> INPUT slot (read by binary_sensor)
             is_active = (bi_state == 1)
+            # Cross-check for output devices: getDevices can return binaryInputs[0]["state"]=1
+            # for every device in a zone when a partial scene fires (zone goes active but only
+            # some devices turn on). The per-device "on" flag in the same response reflects
+            # individual output state and correctly reads False for physically-off devices.
+            # Pure binary-input sensors (output_mode == 0, e.g. buttons, PIR) are not affected.
+            if is_active and dev.get("output_mode", 0) > 0:
+                if not all_device_on.get(dsuid, True):
+                    _LOGGER.debug(
+                        "Binary state suppressed: %s (%s) bi_state=1 but dev.on=False "
+                        "(partial zone scene — issue #62)",
+                        dsuid[:12], dev.get("name", ""),
+                    )
+                    is_active = False
             old_state = self._device_input_states.get(dsuid)
             self._device_input_states[dsuid] = is_active
             if old_state != is_active:
