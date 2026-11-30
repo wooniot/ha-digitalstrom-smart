@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Toetst de versie-bepaling van de telemetrie zonder Home Assistant te installeren.
+"""Test the telemetry version lookup without installing Home Assistant.
 
-De methode _integration_version staat in coordinator.py, dat bij het importeren
-Home Assistant nodig heeft. Daarom halen we hier de BRONTEKST van die ene methode
-op en voeren we die uit met nagebootste onderdelen. Zo toetsen we de echte code,
-niet een kopie ervan.
+_integration_version lives in coordinator.py, which needs Home Assistant at
+import time. So the SOURCE of that one method is extracted and run against
+fakes. This tests the real code, not a copy of it.
 
-Drie gevallen:
-  1. de manifest geeft een versie   -> die wordt gemeld
-  2. het opzoeken mislukt            -> terugval op de constante
-  3. tweede aanroep                  -> uit de cache, geen tweede opzoeking
+Three cases:
+  1. the manifest has a version   -> that version is reported
+  2. the lookup fails             -> fallback to the constant
+  3. second call                  -> from the cache, no second lookup
 """
 import asyncio
 import ast
@@ -17,44 +16,44 @@ import pathlib
 import sys
 import types
 
-BRON = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "digitalstrom_smart" / "coordinator.py"
+SOURCE = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "digitalstrom_smart" / "coordinator.py"
 
 
-def laad_methode(naam="_integration_version"):
-    boom = ast.parse(BRON.read_text())
-    for klasse in [n for n in ast.walk(boom) if isinstance(n, ast.ClassDef)]:
-        for f in klasse.body:
-            if isinstance(f, ast.AsyncFunctionDef) and f.name == naam:
+def load_method(name="_integration_version"):
+    tree = ast.parse(SOURCE.read_text())
+    for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+        for f in cls.body:
+            if isinstance(f, ast.AsyncFunctionDef) and f.name == name:
                 module = ast.Module(body=[f], type_ignores=[])
-                waarschuwingen = []
-                ruimte = {
-                    "INTEGRATION_VERSION": "0.0.0-terugval",
+                warnings = []
+                namespace = {
+                    "INTEGRATION_VERSION": "0.0.0-fallback",
                     "DOMAIN": "digitalstrom_smart",
                     "_LOGGER": types.SimpleNamespace(
                         debug=lambda *a, **k: None,
-                        warning=lambda *a, **k: waarschuwingen.append(a),
+                        warning=lambda *a, **k: warnings.append(a),
                     ),
                 }
-                exec(compile(module, str(BRON), "exec"), ruimte)
-                return ruimte[naam], waarschuwingen
-    raise AssertionError(f"methode {naam} niet gevonden in {BRON}")
+                exec(compile(module, str(SOURCE), "exec"), namespace)
+                return namespace[name], warnings
+    raise AssertionError(f"method {name} not found in {SOURCE}")
 
 
-class NepCoordinator:
+class FakeCoordinator:
     def __init__(self):
         self._version_cache = ""
         self.hass = object()
 
 
-def zet_loader(versie=None, kapot=False):
-    """Zet een nagebootste homeassistant.loader in sys.modules."""
-    aanroepen = {"n": 0}
+def set_loader(version=None, broken=False):
+    """Install a fake homeassistant.loader in sys.modules."""
+    calls = {"n": 0}
 
-    async def async_get_integration(hass, domein):
-        aanroepen["n"] += 1
-        if kapot:
+    async def async_get_integration(hass, domain):
+        calls["n"] += 1
+        if broken:
             raise RuntimeError("integration not found")
-        return types.SimpleNamespace(version=versie)
+        return types.SimpleNamespace(version=version)
 
     ha = types.ModuleType("homeassistant")
     loader = types.ModuleType("homeassistant.loader")
@@ -62,44 +61,44 @@ def zet_loader(versie=None, kapot=False):
     ha.loader = loader
     sys.modules["homeassistant"] = ha
     sys.modules["homeassistant.loader"] = loader
-    return aanroepen
+    return calls
 
 
 def main():
-    methode, waarschuwingen = laad_methode()
-    fouten = []
+    method, warnings = load_method()
+    errors = []
 
-    # 1. versie uit de manifest
-    zet_loader(versie="4.2.3")
-    c = NepCoordinator()
-    uit = asyncio.run(methode(c))
-    print("manifest geeft 4.2.3 ->", uit)
-    if uit != "4.2.3":
-        fouten.append(f"verwacht 4.2.3, kreeg {uit}")
+    # 1. version from the manifest
+    set_loader(version="4.2.3")
+    c = FakeCoordinator()
+    out = asyncio.run(method(c))
+    print("manifest says 4.2.3 ->", out)
+    if out != "4.2.3":
+        errors.append(f"expected 4.2.3, got {out}")
 
-    # 2. opzoeken mislukt -> terugval
-    zet_loader(kapot=True)
-    c = NepCoordinator()
-    uit = asyncio.run(methode(c))
-    print("opzoeken mislukt  ->", uit, "| waarschuwingen:", len(waarschuwingen))
-    if uit != "0.0.0-terugval":
-        fouten.append(f"verwachtte terugval, kreeg {uit}")
-    if not waarschuwingen:
-        fouten.append("mislukte opzoeking moet een waarschuwing loggen, niet alleen debug")
+    # 2. lookup fails -> fallback
+    set_loader(broken=True)
+    c = FakeCoordinator()
+    out = asyncio.run(method(c))
+    print("lookup failed     ->", out, "| warnings:", len(warnings))
+    if out != "0.0.0-fallback":
+        errors.append(f"expected fallback, got {out}")
+    if not warnings:
+        errors.append("a failed lookup must log a warning, not just debug")
 
-    # 3. cache: tweede aanroep zoekt niet opnieuw op
-    aanroepen = zet_loader(versie="4.2.3")
-    c = NepCoordinator()
-    asyncio.run(methode(c))
-    asyncio.run(methode(c))
-    print("aanroepen van de opzoeker bij 2x vragen:", aanroepen["n"])
-    if aanroepen["n"] != 1:
-        fouten.append(f"cache werkt niet: {aanroepen['n']} opzoekingen")
+    # 3. cache: second call does not look up again
+    calls = set_loader(version="4.2.3")
+    c = FakeCoordinator()
+    asyncio.run(method(c))
+    asyncio.run(method(c))
+    print("lookups for 2 calls:", calls["n"])
+    if calls["n"] != 1:
+        errors.append(f"cache does not work: {calls['n']} lookups")
 
-    if fouten:
-        print("MISLUKT:", "; ".join(fouten))
+    if errors:
+        print("FAILED:", "; ".join(errors))
         sys.exit(1)
-    print("alle drie de gevallen goed")
+    print("all three cases passed")
 
 
 if __name__ == "__main__":

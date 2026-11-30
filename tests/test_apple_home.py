@@ -160,7 +160,7 @@ def main():
     hass.entries.clear()
     s3 = asyncio.run(ah.async_setup_apple_home(hass, ["ds"]))
     assert s3["created"]
-    print("apple home: alle controles geslaagd")
+    print("apple home: all checks passed")
 
 
 if __name__ == "__main__":

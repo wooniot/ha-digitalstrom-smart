@@ -150,7 +150,7 @@ def main():
     coord.set_zone_state(10, GL, scene=5)
     assert dag.is_on and not gez.is_on
     assert len({m._attr_unique_id for m in moods}) == len(moods)
-    print("mood switch: alle controles geslaagd")
+    print("mood switch: all checks passed")
 
 
 if __name__ == "__main__":
