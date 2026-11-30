@@ -2388,7 +2388,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
             data = await self._umr200_bad_offsets_store.async_load()
         except Exception as err:  # noqa: BLE001 - storage must never break setup
             # An empty/missing file raises NO exception (async_load returns None), so the
-            # store is really broken here; report it, the blacklist then is per session.
+            # store is really broken here; report it visibly, the blacklist then is per session.
             _LOGGER.warning(
                 "UMR200 bad-offset store could not be loaded (%s); the "
                 "blacklist starts empty and is relearned per session", err,
@@ -2410,7 +2410,7 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                 {"bad_offsets": sorted(self._umr200_bad_offsets)}
             )
         except Exception as err:  # noqa: BLE001 - storage must never break the poll
-            # If saving fails the block only applies to this session; report it.
+            # If saving fails the block only applies to this session; report it visibly.
             _LOGGER.warning(
                 "UMR200 bad-offset blacklist could not be saved (%s); the "
                 "block applies to this session only and is relearned after a "
@@ -2729,7 +2729,8 @@ class DigitalStromCoordinator(DataUpdateCoordinator):
                     name, group, scene, self._apartment_presence, self._apartment_alarms,
                 )
                 # Home ventilation: a callScene on GROUP_HOME_VENTILATION (64) arrives as an
-                # apartment event (zone 0). Start the targeted read for all group-64 UMR200s;
+                # apartment event (zone 0); handled only as presence, the group-64 units would
+                # not be re-read. Start the targeted read for all group-64 UMR200s;
                 # if the event carries no group (0), re-read group 64 on every apartment
                 # callScene (only two reads; _refresh_vent_group returns when there is no unit).
                 if name == "callScene" and group in (0, GROUP_HOME_VENTILATION):
