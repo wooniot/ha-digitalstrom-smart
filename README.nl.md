@@ -253,6 +253,10 @@ Home Assistant gebruikt automatisch de juiste taal op basis van je systeemtaal. 
 
 ## Wijzigingslog
 
+### v4.3.0-beta4 (2026-11-30) — Fix: binaire sensoren onterecht actief na gedeeltelijke zone-scène
+
+- **Fix #62: binaire sensoren flippen niet meer mee bij een gedeeltelijke scène.** Wanneer een scène slechts een deel van de apparaten in een zone inschakelt, geeft de dSS `getDevices`-API voor elk apparaat in de groep `binaryInputs[0]["state"]=1` terug — ook voor apparaten waarvan de uitgang uitgeschakeld bleef. De integratie vergelijkt de binaire toestand nu met de eigen `on`-vlag van het apparaat uit hetzelfde API-antwoord. Voor uitgangsapparaten die uit zijn wordt de binaire toestand onderdrukt. Zuivere binaire ingangen (knoppen, PIR, contacten) zijn niet van invloed. Geen extra API-calls, geen extra dSS-belasting.
+
 ### v4.3.0-beta3 (2026-11-30) — Code opgeschoond, geen functionele wijziging
 
 - Alle commentaar, beschrijvingen en logmeldingen in de code zijn nu Engels en compacter; logregels mengen geen Nederlands en Engels meer.
