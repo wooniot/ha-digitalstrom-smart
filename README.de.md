@@ -245,6 +245,14 @@ Home Assistant verwendet automatisch die richtige Sprache basierend auf Ihrer Sy
 
 ## Änderungsprotokoll
 
+### v4.3.0-beta2 (2026-11-30) — Ausschalter für Telemetrie, geprüftes TLS, Apple Home
+
+- **Telemetrie: echter Ausschalter.** Der anonyme tägliche Ping ist standardmäßig an und lässt sich unter Einstellungen > Geräte & Dienste > Digital Strom Smart > Konfigurieren ausschalten. Aus heißt: es wird nichts gesendet, auch kein wartender Wiederholungsversuch.
+- **Geprüftes TLS.** Der Ping nutzt den gemeinsamen HTTP-Client von Home Assistant; das Serverzertifikat wird geprüft.
+- **Sichere Upgrade-Meldung.** Titel, Text und Link sind fest in der Integration; der Server gibt nur an, welche Meldung gilt.
+- **Verwaiste Apartment-States werden entfernt**, wenn der dSS sie nicht mehr liefert, und ihre Namen sind lesbar (aus v4.2.11).
+- **Pro: Apple Home** (aus v4.3.0-beta1): Stimmungsschalter pro Raum und der Dienst `setup_apple_home` für eine aufgeräumte HomeKit Bridge.
+
 ### v4.2.10 (2026-11-22) — Thermostat-Sollwert kehrt nach 1–2 Minuten nicht mehr zurück
 
 - **Fix #61: Zieltemperatur bleibt auf dem eingestellten Wert.** Nach dem Schreiben eines neuen Sollwerts in Home Assistant kehrte der Temperaturschieberegler innerhalb von 1–2 Minuten auf den alten Wert zurück. Ursache: Der Coordinator ersetzt das komplette Klimastatus-Dict bei jedem Poll, und der DSS kann bis zu ~60 s benötigen, um den neuen Comfort-Sollwert in `NominalValue` zu spiegeln. Die Climate-Entität hält den geschriebenen Wert jetzt bis zu 90 Sekunden und löscht die Sperre, sobald der DSS den neuen Wert bestätigt (innerhalb von 0,4 °C).

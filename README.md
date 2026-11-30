@@ -259,6 +259,14 @@ Home Assistant automatically uses the correct language based on your system lang
 
 ## Changelog
 
+### v4.3.0-beta2 (2026-11-30) — Telemetry off switch, verified TLS, v4.2.11 fixes
+
+- **Telemetry: real off switch.** The anonymous daily ping stays on by default, but can now be switched off under Settings > Devices & Services > Digital Strom Smart > Configure. Off means nothing is sent, also no pending retry. See Privacy & Telemetry.
+- **Verified TLS.** The ping now uses Home Assistant's shared HTTP client, so the server certificate is checked.
+- **Safe upgrade notice.** Title, text and link of the trial/upgrade notice are fixed in the integration (EN/NL/DE); the server only says which notice applies.
+- **Orphaned apartment states are cleaned up** when the dSS no longer reports them, and apartment-state names are readable (from v4.2.11).
+- Includes everything from v4.3.0-beta1 (Apple Home).
+
 ### v4.3.0-beta1 (2026-11-23) — Apple Home: room lights, mood switches, one-step setup
 
 - **Pro: mood switches per room.** Named light scenes become switches with real state: on while the scene is active, off switches the room light off. Generic presets and off scenes get no switch, so Apple Home stays clear.

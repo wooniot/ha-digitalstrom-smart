@@ -253,6 +253,14 @@ Home Assistant gebruikt automatisch de juiste taal op basis van je systeemtaal. 
 
 ## Wijzigingslog
 
+### v4.3.0-beta2 (2026-11-30) — Uit-knop voor telemetrie, gecontroleerde TLS, Apple Home
+
+- **Telemetrie: echte uit-knop.** De anonieme dagelijkse ping staat standaard aan en is nu uit te zetten via Instellingen > Apparaten en diensten > Digital Strom Smart > Configureren. Uit betekent: er wordt niets verstuurd, ook geen wachtende herhaalpoging.
+- **Gecontroleerde TLS.** De ping gebruikt de gedeelde HTTP-client van Home Assistant; het servercertificaat wordt gecontroleerd.
+- **Veilige upgrade-melding.** Titel, tekst en link staan vast in de integratie; de server zegt alleen welke melding van toepassing is.
+- **Verweesde apartment-states worden opgeruimd** als de dSS ze niet meer levert, en de namen zijn leesbaar (uit v4.2.11).
+- **Pro: Apple Home** (uit v4.3.0-beta1): sfeerschakelaars per ruimte en de service `setup_apple_home` voor één opgeruimde HomeKit Bridge.
+
 ### v4.2.10 (2026-11-22) — Thermostaatinstelpunt keert niet meer terug na 1–2 minuten
 
 - **Fix #61: doeltemperatuur blijft op de ingestelde waarde.** Na het schrijven van een nieuwe instelwaarde in Home Assistant keerde de temperatuurschuif binnen 1–2 minuten terug naar de oude waarde. Oorzaak: de coordinator vervangt de volledige climate-status-dict bij elke poll, en de DSS kan tot ~60 s nodig hebben om de nieuwe Comfort-instelwaarde in `NominalValue` te spiegelen. De climate-entiteit houdt de geschreven waarde nu tot 90 seconden vast en verwijdert de blokkade zodra de DSS de nieuwe waarde bevestigt (binnen 0,4 °C).
