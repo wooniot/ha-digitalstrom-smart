@@ -22,6 +22,8 @@ from .const import (
     CONF_BINARY_POLL_INTERVAL,
     CONF_EXTRA_VENTILATION_DSUIDS,
     CONF_DIVERGENT_HALF_RATE,
+    CONF_TELEMETRY,
+    DEFAULT_TELEMETRY,
     DEFAULT_MAIN_POLL_INTERVAL,
     DEFAULT_BINARY_POLL_INTERVAL,
     MIN_POLL_INTERVAL,
@@ -313,6 +315,7 @@ class DigitalStromOptionsFlow(config_entries.OptionsFlow):
         )
         current_extra_vent = entry.options.get(CONF_EXTRA_VENTILATION_DSUIDS, "")
         current_divergent_half = entry.options.get(CONF_DIVERGENT_HALF_RATE, False)
+        current_telemetry = entry.options.get(CONF_TELEMETRY, DEFAULT_TELEMETRY)
 
         interval_selector = vol.All(
             vol.Coerce(int),
@@ -344,6 +347,10 @@ class DigitalStromOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_DIVERGENT_HALF_RATE,
                     default=current_divergent_half,
+                ): bool,
+                vol.Optional(
+                    CONF_TELEMETRY,
+                    default=current_telemetry,
                 ): bool,
             }
         )
