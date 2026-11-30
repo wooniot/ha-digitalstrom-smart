@@ -112,7 +112,7 @@ Nach der Einrichtung können Sie in den Integrationsoptionen:
 - **Zonen auswählen**, die in Home Assistant eingebunden werden sollen
 - **Beschattungsrichtung umkehren**, falls Jalousien/Rollläden in die falsche Richtung fahren
 - **Pro-Lizenzschlüssel eingeben**, um erweiterte Funktionen freizuschalten
-- **Anonyme Nutzungsstatistiken senden** (Opt-in, standardmäßig aus; siehe [Datenschutz & Telemetrie](#datenschutz--telemetrie))
+- **Anonyme Nutzungsstatistiken ausschalten** (standardmäßig an; siehe [Datenschutz & Telemetrie](#datenschutz--telemetrie))
 
 ## Nach einem dSS-Firmware-Update (z. B. 1.19.13)
 
@@ -392,11 +392,13 @@ Hinweis: der zuverlässige SW-KL/Joker-Status und die SW-UMR200-Lüftungsfunktio
 
 ## Datenschutz & Telemetrie
 
-Telemetrie ist **Opt-in und standardmäßig ausgeschaltet**. Ohne Ihr Zutun sendet diese Integration nichts an WoonIoT.
+Telemetrie ist **standardmäßig eingeschaltet** und kann jederzeit ausgeschaltet werden.
 
-**Einschalten:** **Einstellungen > Geräte & Dienste > Digital Strom Smart > Konfigurieren** und *Anonyme Nutzungsstatistiken senden (Opt-in)* aktivieren. Dieselbe Option deaktivieren beendet es; die Integration lädt beim Speichern neu und sendet danach nichts mehr.
+**Ausschalten:** **Einstellungen > Geräte & Dienste > Digital Strom Smart > Konfigurieren** und *Anonyme Nutzungsstatistiken senden* deaktivieren. Die Integration lädt beim Speichern neu; ab dann wird nichts mehr gesendet, auch nicht nach einem Neustart. Option wieder aktivieren, um fortzufahren.
 
-**Wenn eingeschaltet**, sendet die Integration beim Start und danach alle 24 Stunden einen HTTPS-POST an `https://ha-ds.internetist.nl/ha-ds/ping` (bis zu 3 Versuche pro Ping, falls der Server nicht erreichbar ist). Das TLS-Zertifikat wird über den gemeinsamen HTTP-Client von Home Assistant geprüft. Die Antwort wird ignoriert: Es wird nichts vom Server in Home Assistant angezeigt.
+**Solange eingeschaltet**, sendet die Integration beim Start und danach alle 24 Stunden einen HTTPS-POST an `https://ha-ds.internetist.nl/ha-ds/ping` (bis zu 3 Versuche pro Ping, falls der Server nicht erreichbar ist). Das TLS-Zertifikat wird über den gemeinsamen HTTP-Client von Home Assistant geprüft.
+
+**Was mit der Antwort passiert:** Der Server kann einen Hinweistyp zurückgeben: `trial` (keine Lizenz für diesen dSS bekannt) oder `upgrade` (die Pro-Testphase ist abgelaufen). Bei einem bekannten Typ zeigt Home Assistant pro Typ einmal pro Sitzung eine Benachrichtigung mit einem festen Text aus der Integration selbst (Englisch, Niederländisch oder Deutsch, je nach HA-Sprache) und einem Link zu https://wooniot.nl/pro. Texte und Links vom Server werden nie angezeigt; unbekannte Typen werden ignoriert.
 
 **Was gesendet wird:**
 
@@ -411,7 +413,7 @@ Telemetrie ist **Opt-in und standardmäßig ausgeschaltet**. Ohne Ihr Zutun send
 
 Der empfangende Server ist `ha-ds.internetist.nl` (betrieben von Woon IoT BV, gehostet in der EU). Ihre IP-Adresse wird technisch als Teil jeder HTTP-Anfrage empfangen. Es werden keine Daten verkauft oder an Dritte weitergegeben. Details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
 
-**Getrennt von der Telemetrie: Pro-Lizenzprüfung.** Nur wenn Sie einen Pro-Lizenzschlüssel eingeben, prüft die Integration ihn beim Einrichten und alle 6 Stunden über `https://ha-ds.internetist.nl/ha-ds/license` und sendet dabei den Schlüssel und die ersten 8 Zeichen der dSS-Machine-ID. Ohne Schlüssel erfolgt keine Lizenzanfrage. Die kostenlose Stufe kontaktiert WoonIoT nie.
+**Getrennt von der Telemetrie: Pro-Lizenzprüfung.** Nur wenn Sie einen Pro-Lizenzschlüssel eingeben, prüft die Integration ihn beim Einrichten und alle 6 Stunden über `https://ha-ds.internetist.nl/ha-ds/license` und sendet dabei den Schlüssel und die ersten 8 Zeichen der dSS-Machine-ID. Ohne Schlüssel erfolgt keine Lizenzanfrage.
 
 ## Cyber Resilience Act (EU 2024/2847)
 

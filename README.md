@@ -115,7 +115,7 @@ After setup, go to the integration options to:
 - **Select zones** to include in Home Assistant
 - **Invert cover direction** if blinds/screens move the wrong way
 - **Enter Pro license key** to unlock advanced features
-- **Send anonymous usage statistics** (opt-in, off by default; see [Privacy & Telemetry](#privacy--telemetry))
+- **Switch off anonymous usage statistics** (on by default; see [Privacy & Telemetry](#privacy--telemetry))
 
 ## After a dSS firmware update (e.g. 1.19.13)
 
@@ -513,11 +513,13 @@ This is the 2.10.x development cycle rolled up into a single major release. High
 
 ## Privacy & Telemetry
 
-Telemetry is **opt-in and off by default**. Out of the box this integration sends nothing to WoonIoT.
+Telemetry is **on by default** and can be switched off at any time.
 
-**Turning it on:** go to **Settings > Devices & Services > Digital Strom Smart > Configure** and enable *Send anonymous usage statistics (opt-in)*. Disable the same option to stop; the integration reloads on save and nothing is sent after that.
+**Turning it off:** go to **Settings > Devices & Services > Digital Strom Smart > Configure** and disable *Send anonymous usage statistics*. The integration reloads on save; from then on nothing is sent, also after a restart. Switch the option back on to resume.
 
-**When enabled**, the integration sends one HTTPS POST to `https://ha-ds.internetist.nl/ha-ds/ping` at startup and then every 24 hours (up to 3 attempts per ping if the server is unreachable). The TLS certificate is verified through Home Assistant's shared HTTP client. The response is ignored: nothing from the server is shown in Home Assistant.
+**While enabled**, the integration sends one HTTPS POST to `https://ha-ds.internetist.nl/ha-ds/ping` at startup and then every 24 hours (up to 3 attempts per ping if the server is unreachable). The TLS certificate is verified through Home Assistant's shared HTTP client.
+
+**What happens with the response:** the server may answer with a notice type: `trial` (no license known for this dSS) or `upgrade` (the Pro trial has expired). For a known type, Home Assistant shows one notification per type per session, with a fixed text built into the integration (English, Dutch or German, following your HA language) and a link to https://wooniot.nl/pro. Text and links from the server are never shown; unknown types are ignored.
 
 **What is sent:**
 
@@ -532,7 +534,7 @@ Telemetry is **opt-in and off by default**. Out of the box this integration send
 
 The receiving server is `ha-ds.internetist.nl` (operated by Woon IoT BV, hosted in the EU). Your IP address is technically received by the server as part of every HTTP request. No data is sold or shared with third parties. Full details: [wooniot.nl/privacy](https://www.wooniot.nl/privacy)
 
-**Separate from telemetry: Pro license check.** Only if you enter a Pro license key, the integration validates it with `https://ha-ds.internetist.nl/ha-ds/license` at setup and every 6 hours, sending the key and the first 8 characters of the dSS machine ID. Without a key, no license request is made. The Free tier never contacts WoonIoT.
+**Separate from telemetry: Pro license check.** Only if you enter a Pro license key, the integration validates it with `https://ha-ds.internetist.nl/ha-ds/license` at setup and every 6 hours, sending the key and the first 8 characters of the dSS machine ID. Without a key, no license request is made.
 
 ## Cyber Resilience Act (EU 2024/2847)
 
