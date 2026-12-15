@@ -245,6 +245,10 @@ Home Assistant
 - Rain detection via dSS system-protection state
 - Climate control zones (heating and cooling)
 
+### Not supported
+
+- **dS Eagle (video doorbell)** — The dS Eagle video doorbell cannot be integrated into Home Assistant, and this is not expected to change. It has no API and runs fully standalone, independent of the dSS20, so neither this integration nor any other Home Assistant component can reach it. Note: the `binary_sensor.dss_doorbell` entity and the `switch.dss_doorbell` entity reflect the Digital Strom apartment *doorbell scene/alarm* reported by the dSS — they are unrelated to the dS Eagle hardware.
+
 ## Translations
 
 Digital Strom Smart supports multiple languages for all entity names, configuration screens, and state values:
