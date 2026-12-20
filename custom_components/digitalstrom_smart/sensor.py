@@ -7,6 +7,7 @@ Pro: outdoor weather sensors, humidity, brightness
 import logging
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
@@ -42,6 +43,7 @@ except ImportError:
     _PPM_UNIT = "ppm"
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -283,20 +285,46 @@ async def async_setup_entry(
                     )
                 )
 
-    # --- PRO: Outdoor weather sensors ---
-    if coordinator.pro_enabled and coordinator.outdoor_sensors:
+    # --- PRO: Outdoor weather sensors (physical weather station) ---
+    # The dSS weather station is event-based: it only pushes a value when that
+    # value changes. When it is windstill the dSS sends no wind-gust value, so
+    # the key is simply absent from getSensorValues — that is missing data, not
+    # an unavailable sensor. Gating creation on "key present right now" meant a
+    # sensor that existed before vanished after a restart/reload during a quiet
+    # spell and HA left its registry entry stuck as restored/unavailable.
+    # Fix: create a sensor for every outdoor key that is either present now OR
+    # was ever registered before (the entity registry is our record of "once
+    # existed"). RestoreSensor then carries the last value across restarts, and
+    # availability stays tied to the dSS connection only. (René / outdoor_windgust)
+    if coordinator.pro_enabled:
+        ent_reg = er.async_get(hass)
+        registered = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
+
+        outdoor_prefix = f"ds_{dss_id}_outdoor_"
+        known_outdoor: set[str] = set(coordinator.outdoor_sensors.keys())
+        for ent in registered:
+            if ent.domain == "sensor" and ent.unique_id.startswith(outdoor_prefix):
+                known_outdoor.add(ent.unique_id[len(outdoor_prefix):])
         for sensor_key, sensor_def in OUTDOOR_SENSORS.items():
-            if sensor_key in coordinator.outdoor_sensors:
+            if sensor_key in known_outdoor:
                 entities.append(
                     DigitalStromOutdoorSensor(
                         coordinator, sensor_key, sensor_def
                     )
                 )
 
-    # --- PRO: Weather-service outdoor temperature + sun position (no station needed) ---
-    if coordinator.pro_enabled:
+        # --- PRO: Weather-service outdoor temperature + sun position (no station needed) ---
+        # Same reasoning: recreate any ws sensor that already exists so a poll gap
+        # never leaves it stuck unavailable.
+        ws_prefix = f"ds_{dss_id}_ws_"
+        known_ws: set[str] = {
+            k for k in OUTDOOR_WS_SENSORS if coordinator.outdoor_value(k) is not None
+        }
+        for ent in registered:
+            if ent.domain == "sensor" and ent.unique_id.startswith(ws_prefix):
+                known_ws.add(ent.unique_id[len(ws_prefix):])
         for ws_key, ws_cfg in OUTDOOR_WS_SENSORS.items():
-            if coordinator.outdoor_value(ws_key) is not None:
+            if ws_key in known_ws:
                 entities.append(DigitalStromWeatherServiceSensor(coordinator, ws_key, ws_cfg))
 
     # --- PRO: Per-circuit (dSM) power + energy sensors ---
@@ -707,10 +735,12 @@ class DigitalStromDeviceSensor(CoordinatorEntity, SensorEntity):
         self.async_write_ha_state()
 
 
-class DigitalStromWeatherServiceSensor(CoordinatorEntity, SensorEntity):
+class DigitalStromWeatherServiceSensor(CoordinatorEntity, RestoreSensor):
     """Weather-service outdoor temperature / sun position (apartment, PRO).
 
-    Sourced from /json/apartment/getSensorValues — works without a weather station."""
+    Sourced from /json/apartment/getSensorValues — works without a weather
+    station. Keeps the last value across a poll gap or restart (RestoreSensor)
+    and is only unavailable when the dSS connection drops."""
 
     _attr_has_entity_name = True
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -718,6 +748,7 @@ class DigitalStromWeatherServiceSensor(CoordinatorEntity, SensorEntity):
     def __init__(self, coordinator: DigitalStromCoordinator, key: str, cfg: dict) -> None:
         super().__init__(coordinator)
         self._key = key
+        self._last_value: float | None = None
         dss_id = coordinator.dss_id
         self._attr_unique_id = f"ds_{dss_id}_ws_{key}"
         self._attr_translation_key = cfg["tkey"]
@@ -732,17 +763,34 @@ class DigitalStromWeatherServiceSensor(CoordinatorEntity, SensorEntity):
             "model": "dSS",
         }
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_sensor_data()
+        if last is not None and last.native_value is not None:
+            self._last_value = last.native_value
+
     @property
     def native_value(self):
-        return self.coordinator.outdoor_value(self._key)
+        value = self.coordinator.outdoor_value(self._key)
+        if value is not None:
+            self._last_value = value
+        return self._last_value
 
     @callback
     def _handle_coordinator_update(self) -> None:
         self.async_write_ha_state()
 
 
-class DigitalStromOutdoorSensor(CoordinatorEntity, SensorEntity):
-    """Outdoor weather sensor from dSS. PRO."""
+class DigitalStromOutdoorSensor(CoordinatorEntity, RestoreSensor):
+    """Outdoor weather sensor from dSS. PRO.
+
+    Event-based: the dSS only pushes a value when it changes. Between events
+    (e.g. no wind gust while it is windstill) the value is simply absent — that
+    is missing data, not an unavailable sensor. So the last known value is kept
+    and restored across restarts (RestoreSensor); the state is only "unknown"
+    when no value has ever been seen, and only "unavailable" when the dSS
+    connection itself drops (handled by CoordinatorEntity.available). No
+    staleness/time-out check is applied."""
 
     _attr_has_entity_name = True
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -755,6 +803,7 @@ class DigitalStromOutdoorSensor(CoordinatorEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator)
         self._sensor_key = sensor_key
+        self._last_value: float | None = None
         dss_id = coordinator.dss_id
         self._attr_unique_id = f"ds_{dss_id}_outdoor_{sensor_key}"
         translation_key = OUTDOOR_SENSOR_TRANSLATION_KEYS.get(sensor_key)
@@ -771,10 +820,21 @@ class DigitalStromOutdoorSensor(CoordinatorEntity, SensorEntity):
             "model": "dSS",
         }
 
+    async def async_added_to_hass(self) -> None:
+        """Restore the last known value so a restart during a quiet spell does
+        not blank the sensor."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_sensor_data()
+        if last is not None and last.native_value is not None:
+            self._last_value = last.native_value
+
     @property
     def native_value(self) -> float | None:
         data = self.coordinator.outdoor_sensors.get(self._sensor_key, {})
-        return data.get("value")
+        value = data.get("value") if isinstance(data, dict) else None
+        if value is not None:
+            self._last_value = value
+        return self._last_value
 
     @callback
     def _handle_coordinator_update(self) -> None:
